@@ -32,6 +32,10 @@ pub const PIVCO_AVX2: u32 = 8;
 pub const PIVCO_AVX512: u32 = 16;
 /// The pivco AVX-512 GFNI/BITALG histogram (Go kernel `hasHistAVX512`).
 pub const PIVCO_HIST_AVX512: u32 = 32;
+/// The SIMD128 exec loops and stats on wasm32 (`-C target-feature=+simd128`).
+pub const WASM_SIMD: u32 = 64;
+/// The SIMD128 pivco kernels on wasm32.
+pub const PIVCO_WASM: u32 = 128;
 
 static DISABLED: AtomicU32 = AtomicU32::new(0);
 
