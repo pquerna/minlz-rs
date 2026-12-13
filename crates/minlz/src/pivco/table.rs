@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use core::mem::MaybeUninit;
+
 use super::kernel::{
     KIND_BOTH, KIND_FLAT, KIND_FULL, KIND_LEAF_LEFT, R2S_LEN, Rec, load64, store64,
 };
@@ -61,12 +63,39 @@ struct Chunk {
 /// An internal node of the build walk, waiting for its right child.
 #[derive(Clone, Copy, Default)]
 struct Open {
-    this: usize,
-    lrank: usize,
-    rrec: usize,
-    rrank: usize,
+    this: u16,
+    lrank: u16,
+    rrec: u16,
+    rrank: u16,
     depth: u8,
     right: bool,
+}
+
+/// Reports whether any byte in `lens` has a high nibble set (`>= 16`).
+#[inline(always)]
+fn any_len_ge_16(lens: &[u8; 256]) -> bool {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        use core::arch::wasm32::{u8x16_splat, v128_and, v128_any_true, v128_load, v128_or};
+        let p = lens.as_ptr();
+        // SAFETY: lens has 256 bytes = 16 * 16 bytes.
+        unsafe {
+            let mut acc = v128_load(p.cast());
+            for i in 1..16 {
+                acc = v128_or(acc, v128_load(p.add(16 * i).cast()));
+            }
+            v128_any_true(v128_and(acc, u8x16_splat(0xF0)))
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
+    {
+        let or = lens
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .fold(0, |a, c| a | load64(c, 0));
+        or & 0xF0F0F0F0F0F0F0F0 != 0
+    }
 }
 
 impl Table {
@@ -81,17 +110,30 @@ impl Table {
             return Ok(());
         }
         self.nsched = 0;
-        // build reads lengths as 4 bits.
-        let or = lens
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .fold(0, |a, c| a | load64(c, 0));
-        if or & 0xF0F0F0F0F0F0F0F0 != 0 {
+        if any_len_ge_16(lens) {
             return Err(ERR_CODE_LEN);
         }
         self.lens = *lens;
-        self.build()
+        self.build_inner(true, false)
+    }
+
+    /// Variant of [`Table::set_lengths`] for the MinLZ SIMD decoder: rejects a lone symbol
+    /// whose length is not 1 (avoiding a separate `used`/`sum` scan in the caller), and skips
+    /// populating `s2r` when `build_s2r` is false.
+    pub(crate) fn set_lengths_simd(
+        &mut self,
+        lens: &[u8; 256],
+        build_s2r: bool,
+    ) -> Result<(), Error> {
+        if self.nsched != 0 && self.lens == *lens {
+            return Ok(());
+        }
+        self.nsched = 0;
+        if any_len_ge_16(lens) {
+            return Err(ERR_CODE_LEN);
+        }
+        self.lens = *lens;
+        self.build_inner(build_s2r, true)
     }
 
     /// Reports whether the table is built.
@@ -182,27 +224,33 @@ impl Table {
 
     /// Ports upstream `pivco_build_decode_core` and the tail of `pivco_build_codec_table`
     /// (`src/huffman_table.c`) on the lengths, which must all be below 16.
-    fn build(&mut self) -> Result<(), Error> {
+    fn build_inner(&mut self, build_s2r: bool, single_len1: bool) -> Result<(), Error> {
         // Symbols are counted and placed in 8 interleaved segments of the symbol range (C
         // uses 4 quarters): neighboring symbols often share a length, and every counter or
         // cursor update waits for the previous one of its segment and length.
         // The segments only span the symbols up to the last 8 with a length: small alphabets
         // leave the rest 0, and symbols of length 0 are never placed.
         let l = &self.lens;
-        let mut q = 32;
+        let lp = l.as_ptr();
+        let mut q = 32usize;
         while q > 1 && load64(l, 8 * q - 8) == 0 {
             q -= 1;
         }
         let mut h = [[0u8; 16]; 8];
-        for i in 0..q {
-            h[0][usize::from(l[i] & 15)] += 1;
-            h[1][usize::from(l[q + i] & 15)] += 1;
-            h[2][usize::from(l[2 * q + i] & 15)] += 1;
-            h[3][usize::from(l[3 * q + i] & 15)] += 1;
-            h[4][usize::from(l[4 * q + i] & 15)] += 1;
-            h[5][usize::from(l[5 * q + i] & 15)] += 1;
-            h[6][usize::from(l[6 * q + i] & 15)] += 1;
-            h[7][usize::from(l[7 * q + i] & 15)] += 1;
+        // SAFETY: 8 * q <= 256 = self.lens.len(), so s * q + i < 256 for all s in 0..8, i in 0..q.
+        unsafe {
+            let (p0, p1, p2, p3) = (lp, lp.add(q), lp.add(2 * q), lp.add(3 * q));
+            let (p4, p5, p6, p7) = (lp.add(4 * q), lp.add(5 * q), lp.add(6 * q), lp.add(7 * q));
+            for i in 0..q {
+                h[0][usize::from(*p0.add(i) & 15)] += 1;
+                h[1][usize::from(*p1.add(i) & 15)] += 1;
+                h[2][usize::from(*p2.add(i) & 15)] += 1;
+                h[3][usize::from(*p3.add(i) & 15)] += 1;
+                h[4][usize::from(*p4.add(i) & 15)] += 1;
+                h[5][usize::from(*p5.add(i) & 15)] += 1;
+                h[6][usize::from(*p6.add(i) & 15)] += 1;
+                h[7][usize::from(*p7.add(i) & 15)] += 1;
+            }
         }
         // The symbols past the segments have length 0.
         h[0][0] += (256 - 8 * q) as u8;
@@ -210,72 +258,59 @@ impl Table {
         let mut base = [0u8; 16]; // first item of each length
         let (mut n, mut kraft) = (0usize, 0usize);
         for ln in 1..=MAX_CODE_LEN {
-            let c: usize = h.iter().map(|s| usize::from(s[ln])).sum();
+            let c = usize::from(h[0][ln])
+                + usize::from(h[1][ln])
+                + usize::from(h[2][ln])
+                + usize::from(h[3][ln])
+                + usize::from(h[4][ln])
+                + usize::from(h[5][ln])
+                + usize::from(h[6][ln])
+                + usize::from(h[7][ln]);
             base[ln] = n as u8;
             count[ln] = c as u16;
             n += c;
             kraft += c << (MAX_CODE_LEN - ln);
         }
-        let zeros: usize = h.iter().map(|s| usize::from(s[0])).sum();
+        let zeros = usize::from(h[0][0])
+            + usize::from(h[1][0])
+            + usize::from(h[2][0])
+            + usize::from(h[3][0])
+            + usize::from(h[4][0])
+            + usize::from(h[5][0])
+            + usize::from(h[6][0])
+            + usize::from(h[7][0]);
         if n + zeros != 256 {
             return Err(ERR_CODE_LEN); // lengths 12..15
         }
         if n == 0 {
             return Err(ERR_NO_SYMBOLS);
         }
-        // Cursors into items: per length in ascending symbol order, unused symbols last.
-        // Segment k's cursors are base plus the counts of segments 0..k-1, added bytewise. A
-        // cursor only reaches 256, and carries into the next length's, when no symbol from
-        // segment k on has its length and none is longer, so only unused cursors go wrong.
-        // Lane 0 sums zero counts only, of segments 0 to 6 and the symbols past the segments
-        // (at most 256 - q); the zero cursors are set apart.
-        let mut cur = [[0u8; 16]; 8];
-        let (mut b0, mut b1, mut z) = (load64(&base, 0), load64(&base, 8), n as u8);
-        for (c, hk) in cur.iter_mut().zip(&h) {
-            store64(c, 0, b0);
-            store64(c, 8, b1);
-            c[0] = z;
-            z = z.wrapping_add(hk[0]);
-            b0 = b0.wrapping_add(load64(hk, 0));
-            b1 = b1.wrapping_add(load64(hk, 8));
-        }
-        let mut items = [0u8; 256];
-        for i in 0..q {
-            let ln = |s: usize| usize::from(l[s * q + i] & 15);
-            let (a, b, c, d) = (ln(0), ln(1), ln(2), ln(3));
-            // One load per cursor: the compiler would reload it after the items store.
-            let (pa, pb, pc, pd) = (cur[0][a], cur[1][b], cur[2][c], cur[3][d]);
-            items[usize::from(pa)] = i as u8;
-            items[usize::from(pb)] = (q + i) as u8;
-            items[usize::from(pc)] = (2 * q + i) as u8;
-            items[usize::from(pd)] = (3 * q + i) as u8;
-            cur[0][a] = pa.wrapping_add(1);
-            cur[1][b] = pb.wrapping_add(1);
-            cur[2][c] = pc.wrapping_add(1);
-            cur[3][d] = pd.wrapping_add(1);
-            let (a, b, c, d) = (ln(4), ln(5), ln(6), ln(7));
-            let (pa, pb, pc, pd) = (cur[4][a], cur[5][b], cur[6][c], cur[7][d]);
-            items[usize::from(pa)] = (4 * q + i) as u8;
-            items[usize::from(pb)] = (5 * q + i) as u8;
-            items[usize::from(pc)] = (6 * q + i) as u8;
-            items[usize::from(pd)] = (7 * q + i) as u8;
-            cur[4][a] = pa.wrapping_add(1);
-            cur[5][b] = pb.wrapping_add(1);
-            cur[6][c] = pc.wrapping_add(1);
-            cur[7][d] = pd.wrapping_add(1);
-        }
-
-        self.s2r = [0xFF; 256];
         if n == 1 {
-            let s = items[0];
+            if single_len1 && count[1] != 1 {
+                return Err(ERR_CODE_LEN);
+            }
+            // Find the lone used symbol without building `cur`/`items`.
+            let mut s = 0u8;
+            for (i, &v) in l[..8 * q].iter().enumerate() {
+                if v != 0 {
+                    s = i as u8;
+                    break;
+                }
+            }
+            if build_s2r {
+                self.s2r = [0xFF; 256];
+                self.s2r[usize::from(s)] = 0;
+                self.r2s = [0; R2S_LEN];
+            } else {
+                self.r2s[..64].fill(0);
+            }
             self.sched[0] = Rec {
                 op: KIND_BOTH,
                 param: 0,
                 right: 0,
             };
-            self.r2s = [0; R2S_LEN];
-            self.r2s[..2].fill(s);
-            self.s2r[usize::from(s)] = 0;
+            self.r2s[0] = s;
+            self.r2s[1] = s;
             (self.nranks, self.nsched) = (2, 1);
             return Ok(());
         }
@@ -283,25 +318,97 @@ impl Table {
             return Err(ERR_KRAFT);
         }
 
+        // Cursors into items: per length in ascending symbol order, unused symbols last.
+        // Segment k's cursors are base plus the counts of segments 0..k-1, added bytewise.
+        let mut cur: MaybeUninit<[[u8; 16]; 8]> = MaybeUninit::uninit();
+        let (mut b0, mut b1, mut z) = (load64(&base, 0), load64(&base, 8), n as u8);
+        // SAFETY: every byte of cur[0..8] is written before cur is read below.
+        let cur: &mut [[u8; 16]; 8] = unsafe {
+            let cp = cur.as_mut_ptr().cast::<[u8; 16]>();
+            for (k, hk) in h.iter().enumerate() {
+                let c = &mut *cp.add(k);
+                store64(c, 0, b0);
+                store64(c, 8, b1);
+                c[0] = z;
+                z = z.wrapping_add(hk[0]);
+                b0 = b0.wrapping_add(load64(hk, 0));
+                b1 = b1.wrapping_add(load64(hk, 8));
+            }
+            cur.assume_init_mut()
+        };
+        let mut items: [MaybeUninit<u8>; 256] = [MaybeUninit::uninit(); 256];
+        let ip = items.as_mut_ptr().cast::<u8>();
+        // SAFETY: 8 * q <= 256, and every cursor byte is < 256 so ip.add(pa) is in bounds.
+        // Every slot in items[..n] is written by the n used symbols.
+        unsafe {
+            let (p0, p1, p2, p3) = (lp, lp.add(q), lp.add(2 * q), lp.add(3 * q));
+            let (p4, p5, p6, p7) = (lp.add(4 * q), lp.add(5 * q), lp.add(6 * q), lp.add(7 * q));
+            for i in 0..q {
+                let (a, b, c, d) = (
+                    usize::from(*p0.add(i) & 15),
+                    usize::from(*p1.add(i) & 15),
+                    usize::from(*p2.add(i) & 15),
+                    usize::from(*p3.add(i) & 15),
+                );
+                let (pa, pb, pc, pd) = (cur[0][a], cur[1][b], cur[2][c], cur[3][d]);
+                *ip.add(usize::from(pa)) = i as u8;
+                *ip.add(usize::from(pb)) = (q + i) as u8;
+                *ip.add(usize::from(pc)) = (2 * q + i) as u8;
+                *ip.add(usize::from(pd)) = (3 * q + i) as u8;
+                cur[0][a] = pa.wrapping_add(1);
+                cur[1][b] = pb.wrapping_add(1);
+                cur[2][c] = pc.wrapping_add(1);
+                cur[3][d] = pd.wrapping_add(1);
+                let (a, b, c, d) = (
+                    usize::from(*p4.add(i) & 15),
+                    usize::from(*p5.add(i) & 15),
+                    usize::from(*p6.add(i) & 15),
+                    usize::from(*p7.add(i) & 15),
+                );
+                let (pa, pb, pc, pd) = (cur[4][a], cur[5][b], cur[6][c], cur[7][d]);
+                *ip.add(usize::from(pa)) = (4 * q + i) as u8;
+                *ip.add(usize::from(pb)) = (5 * q + i) as u8;
+                *ip.add(usize::from(pc)) = (6 * q + i) as u8;
+                *ip.add(usize::from(pd)) = (7 * q + i) as u8;
+                cur[4][a] = pa.wrapping_add(1);
+                cur[5][b] = pb.wrapping_add(1);
+                cur[6][c] = pc.wrapping_add(1);
+                cur[7][d] = pd.wrapping_add(1);
+            }
+        }
+        // SAFETY: items[..n] was initialized by the n used symbols above.
+        let items: &[u8] = unsafe { core::slice::from_raw_parts(ip, n) };
+
+        if build_s2r {
+            self.s2r = [0xFF; 256];
+        }
+
         // Each length splits into chunks by the set bits of its count, largest first,
         // taking that length's symbols in order. A count of at most 256 has at most 8 set bits.
-        let mut chunks = [Chunk::default(); MAX_CODE_LEN * 8];
-        let (mut nc, mut idx) = (0, 0usize);
+        let mut chunks: [MaybeUninit<Chunk>; MAX_CODE_LEN * 8] =
+            [MaybeUninit::uninit(); MAX_CODE_LEN * 8];
+        let (mut nc, mut idx) = (0usize, 0usize);
         for ln in 1..=MAX_CODE_LEN as u8 {
             let mut c = count[usize::from(ln)];
             while c != 0 {
                 let b = (15 - c.leading_zeros()) as u8;
                 let d = if b > 0 { ln - b } else { ln };
-                chunks[nc] = Chunk {
-                    depth: d,
-                    bit: b,
-                    idx: idx as u8,
-                };
+                // SAFETY: each length contributes at most 8 chunks, so nc < MAX_CODE_LEN * 8.
+                unsafe {
+                    chunks.get_unchecked_mut(nc).write(Chunk {
+                        depth: d,
+                        bit: b,
+                        idx: idx as u8,
+                    });
+                }
                 nc += 1;
                 idx += 1 << b;
                 c &= !(1 << b);
             }
         }
+        // SAFETY: chunks[..nc] was just initialized.
+        let chunks: &mut [Chunk] =
+            unsafe { core::slice::from_raw_parts_mut(chunks.as_mut_ptr().cast(), nc) };
         // Stable sort by depth; generation order is already nearly sorted.
         for i in 1..nc {
             let x = chunks[i];
@@ -316,67 +423,85 @@ impl Table {
         // C dc_gen as a loop: a pre-order walk over the depth-sorted chunks, where each
         // open internal node waits on the stack for its right child. A complete code
         // guarantees that the next chunk is never shallower than the current node.
-        let mut stack = [Open::default(); MAX_CODE_LEN];
-        let (mut sp, mut nrec, mut rank, mut depth) = (0, 0, 0usize, 0u8);
-        for c in &chunks[..nc] {
-            while depth < c.depth {
-                stack[sp] = Open {
-                    this: nrec,
-                    lrank: rank,
-                    depth,
-                    ..Open::default()
-                };
-                sp += 1;
-                nrec += 1;
-                depth += 1;
-            }
-            if c.bit == 0 {
-                let s = items[usize::from(c.idx)]; // a leaf has no record
-                self.r2s[rank] = s;
-                self.s2r[usize::from(s)] = rank as u8;
-                rank += 1;
-            } else {
-                let op = if c.bit > 1 {
-                    KIND_FLAT | c.bit << 2
-                } else {
-                    KIND_BOTH
-                };
-                self.sched[nrec] = Rec {
-                    op,
-                    param: rank as u8,
-                    right: 0,
-                };
-                nrec += 1;
-                let syms = &items[usize::from(c.idx)..][..1 << c.bit];
-                self.r2s[rank..rank + syms.len()].copy_from_slice(syms);
-                for (i, &s) in syms.iter().enumerate() {
-                    self.s2r[usize::from(s)] = (rank + i) as u8;
+        let mut stack: [MaybeUninit<Open>; MAX_CODE_LEN] = [MaybeUninit::uninit(); MAX_CODE_LEN];
+        let (mut sp, mut nrec, mut rank, mut depth) = (0usize, 0usize, 0usize, 0u8);
+        let r2s_p = self.r2s.as_mut_ptr();
+        let sched_p = self.sched.as_mut_ptr();
+        let s2r_p = self.s2r.as_mut_ptr();
+        // SAFETY: a valid complete code of <= 256 symbols has depth <= MAX_CODE_LEN,
+        // nrec <= 255, rank <= 256, and every chunk slice lies inside items[..n].
+        unsafe {
+            for c in chunks.iter() {
+                while depth < c.depth {
+                    stack.get_unchecked_mut(sp).write(Open {
+                        this: nrec as u16,
+                        lrank: rank as u16,
+                        rrec: 0,
+                        rrank: 0,
+                        depth,
+                        right: false,
+                    });
+                    sp += 1;
+                    nrec += 1;
+                    depth += 1;
                 }
-                rank += syms.len();
-            }
-            while sp > 0 {
-                let f = &mut stack[sp - 1];
-                if !f.right {
-                    (f.right, f.rrec, f.rrank) = (true, nrec, rank);
-                    depth = f.depth + 1;
-                    break;
-                }
-                // Only a left child can be a lone leaf: depth d's only singleton chunk is
-                // length d's bit-0 chunk, which sorts first among depth-d chunks.
-                let op = if f.rrec == f.this + 1 && f.rrank == f.lrank + 1 {
-                    KIND_LEAF_LEFT
+                if c.bit == 0 {
+                    let s = *items.get_unchecked(usize::from(c.idx)); // a leaf has no record
+                    *r2s_p.add(rank) = s;
+                    if build_s2r {
+                        *s2r_p.add(usize::from(s)) = rank as u8;
+                    }
+                    rank += 1;
                 } else {
-                    KIND_FULL
-                };
-                self.sched[f.this] = Rec {
-                    op,
-                    param: (f.rrank - 1) as u8,
-                    right: (f.rrec - f.this) as u8,
-                };
-                sp -= 1;
+                    let op = if c.bit > 1 {
+                        KIND_FLAT | c.bit << 2
+                    } else {
+                        KIND_BOTH
+                    };
+                    *sched_p.add(nrec) = Rec {
+                        op,
+                        param: rank as u8,
+                        right: 0,
+                    };
+                    nrec += 1;
+                    let clen = 1usize << c.bit;
+                    let src = items.as_ptr().add(usize::from(c.idx));
+                    core::ptr::copy_nonoverlapping(src, r2s_p.add(rank), clen);
+                    if build_s2r {
+                        for i in 0..clen {
+                            *s2r_p.add(usize::from(*src.add(i))) = (rank + i) as u8;
+                        }
+                    }
+                    rank += clen;
+                }
+                while sp > 0 {
+                    let f = stack.get_unchecked_mut(sp - 1).assume_init_mut();
+                    if !f.right {
+                        (f.right, f.rrec, f.rrank) = (true, nrec as u16, rank as u16);
+                        depth = f.depth + 1;
+                        break;
+                    }
+                    // Only a left child can be a lone leaf: depth d's only singleton chunk is
+                    // length d's bit-0 chunk, which sorts first among depth-d chunks.
+                    let op = if f.rrec == f.this + 1 && f.rrank == f.lrank + 1 {
+                        KIND_LEAF_LEFT
+                    } else {
+                        KIND_FULL
+                    };
+                    *sched_p.add(usize::from(f.this)) = Rec {
+                        op,
+                        param: (f.rrank - 1) as u8,
+                        right: (f.rrec - f.this) as u8,
+                    };
+                    sp -= 1;
+                }
             }
         }
-        self.r2s[rank..].fill(0);
+        if build_s2r {
+            self.r2s[rank..].fill(0);
+        } else {
+            self.r2s[rank..(rank + 64).min(R2S_LEN)].fill(0);
+        }
         (self.nranks, self.nsched) = (rank as u16, nrec as u16);
         Ok(())
     }
