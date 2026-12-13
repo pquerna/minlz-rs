@@ -241,151 +241,6 @@ impl Out<'_> {
     }
 }
 
-/// Register-resident snapshot of [`Encoder`]'s chunk stream cursors and base pointers for the
-/// hot parser loops (`parse_block`, `parse_fast`, `parse_better`). Keeping these fields in local
-/// variables (passed by value, never by `&mut` to cold helpers) avoids reloading `self.s` and
-/// ~22 linear-memory loads/stores per match on wasm32.
-#[derive(Clone, Copy)]
-pub(super) struct FastState {
-    tok_p: *mut u8,
-    ll_p: *mut u8,
-    offc_p: *mut u8,
-    esc_p: *mut u8,
-    raw_p: *mut u8,
-    buf_p: *mut u8,
-    n_tok: usize,
-    n_ll: usize,
-    n_offc: usize,
-    n_esc: usize,
-    n_raw: usize,
-    n_lits: usize,
-    acc: u64,
-    nacc: usize,
-    overlap: bool,
-    no_overlap: bool,
-    plain: bool,
-}
-
-impl FastState {
-    #[inline(always)]
-    pub(super) fn fast(
-        &self,
-        src_len: usize,
-        from: usize,
-        base: usize,
-        s: usize,
-        offset: usize,
-    ) -> bool {
-        self.plain
-            && base - from <= MAX_LONG
-            && src_len - from >= MAX_LEN
-            && self.one_op(offset, s - base)
-    }
-
-    #[inline(always)]
-    pub(super) fn one_op(&self, offset: usize, length: usize) -> bool {
-        length <= MAX_LEN && (offset >= length || !self.no_overlap)
-            || length <= MAX_LONG && offset >= MAX_LEN
-    }
-
-    #[inline(always)]
-    pub(super) fn put_offset_bits(&mut self, offset: usize) {
-        debug_assert!(self.n_offc < CHUNK_OPS);
-        debug_assert!(self.n_raw < RAW_SIZE);
-        let b = (usize::BITS - (offset | 8).leading_zeros()) as usize - 4;
-        // SAFETY: n_offc < CHUNK_OPS because n_tok < CHUNK_OPS and each op emits at most 1 offset.
-        unsafe { *self.offc_p.add(self.n_offc) = (8 * b + (offset >> b)) as u8 };
-        self.n_offc += 1;
-        let v = (offset & ((1 << b) - 1)) as u64;
-        let acc = self.acc | (v << (self.nacc & 63));
-        let n = b + self.nacc;
-        // SAFETY: n_raw < RAW_SIZE and raw holds RAW_SIZE + 3 bytes.
-        unsafe {
-            self.raw_p
-                .add(self.n_raw)
-                .cast::<u32>()
-                .write_unaligned((acc as u32).to_le());
-        }
-        let k = n >> 5;
-        self.n_raw += k << 2;
-        self.acc = acc >> ((k << 5) & 63);
-        self.nacc = n & 31;
-    }
-
-    #[inline(always)]
-    pub(super) fn put_lits(&mut self, src: &[u8], from: usize, ll: usize) {
-        let n = self.n_lits;
-        if ll > MAX_LEN {
-            // SAFETY: caller checked fast(); from + ll <= src.len() and n + ll <= s.buf.len().
-            unsafe {
-                core::ptr::copy_nonoverlapping(src.as_ptr().add(from), self.buf_p.add(n), ll);
-            }
-        } else {
-            #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
-            {
-                use core::arch::wasm32::{v128_load, v128_store};
-                // SAFETY: caller checked fast() (`src.len() - from >= MAX_LEN`), and
-                // `n <= from` with `s.buf.len() >= src.len()`, so both 32-byte spans are valid.
-                unsafe {
-                    let sp = src.as_ptr().add(from);
-                    let dp = self.buf_p.add(n);
-                    let a = v128_load(sp.cast());
-                    let b = v128_load(sp.add(16).cast());
-                    v128_store(dp.cast(), a);
-                    v128_store(dp.add(16).cast(), b);
-                }
-            }
-            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
-            {
-                // SAFETY: as above; 32-byte fixed copy inlines without a memcpy call.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        src.as_ptr().add(from),
-                        self.buf_p.add(n),
-                        MAX_LEN,
-                    );
-                }
-            }
-        }
-        self.n_lits = n + ll;
-    }
-
-    #[inline(always)]
-    pub(super) fn put_ll(&mut self, ll: usize) -> u8 {
-        debug_assert!(self.n_ll < CHUNK_OPS);
-        let n = ll.min(1);
-        // SAFETY: n_ll <= n_tok < CHUNK_OPS.
-        unsafe { *self.ll_p.add(self.n_ll) = ll.min(MAX_LEN + 1) as u8 };
-        self.n_ll += n;
-        if ll > MAX_LEN {
-            debug_assert!(self.n_esc < 2 * CHUNK_OPS);
-            // SAFETY: each op writes at most 2 escapes and n_tok < CHUNK_OPS.
-            unsafe { *self.esc_p.add(self.n_esc) = (ll - MAX_LEN - 1) as u8 };
-            self.n_esc += 1;
-        }
-        (n as u8) << 1
-    }
-
-    #[inline(always)]
-    pub(super) fn put_match(&mut self, mut t: u8, offset: usize, length: usize) -> bool {
-        debug_assert!(self.n_tok < CHUNK_OPS);
-        if length > MAX_LEN {
-            debug_assert!(self.n_esc < 2 * CHUNK_OPS);
-            // SAFETY: each op writes at most 2 escapes and n_tok < CHUNK_OPS.
-            unsafe { *self.esc_p.add(self.n_esc) = (length - MAX_LEN - 1) as u8 };
-            self.n_esc += 1;
-            t |= ((MAX_LEN + 1) << 2) as u8;
-        } else {
-            t |= (length as u8) << 2;
-            self.overlap |= offset < length;
-        }
-        // SAFETY: n_tok < CHUNK_OPS.
-        unsafe { *self.tok_p.add(self.n_tok) = t };
-        self.n_tok += 1;
-        self.n_tok == CHUNK_OPS
-    }
-}
-
 /// Builds SIMD blocks, Go's `simdEncoder`. Parsers emit operations, which are coded a chunk at a
 /// time, then finish codes the literals and writes the block.
 pub(crate) struct Encoder<'a> {
@@ -718,51 +573,37 @@ impl<'a> Encoder<'a> {
         s.c.have = [false; LITS + 1];
     }
 
-    /// Captures a register-resident [`FastState`] for the hot parser loop.
-    #[inline(always)]
-    pub(super) fn begin_fast(&mut self) -> FastState {
-        let s = &mut *self.s;
-        FastState {
-            tok_p: s.tok.as_mut_ptr(),
-            ll_p: s.ll.as_mut_ptr(),
-            offc_p: s.offc.as_mut_ptr(),
-            esc_p: s.esc.as_mut_ptr(),
-            raw_p: s.raw.as_mut_ptr(),
-            buf_p: s.buf.as_mut_ptr(),
-            n_tok: self.n_tok,
-            n_ll: self.n_ll,
-            n_offc: self.n_offc,
-            n_esc: self.n_esc,
-            n_raw: self.n_raw,
-            n_lits: self.n_lits,
-            acc: self.acc,
-            nacc: self.nacc,
-            overlap: self.overlap,
-            no_overlap: self.no_overlap,
-            plain: self.delta_div == 0,
-        }
-    }
-
-    /// Writes `st` (and the parser's `pos`/`rep`) back to `self` before any cold helper or exit.
-    #[inline(always)]
-    pub(super) fn flush_fast(&mut self, st: FastState, pos: usize, rep: usize) {
-        self.n_tok = st.n_tok;
-        self.n_ll = st.n_ll;
-        self.n_offc = st.n_offc;
-        self.n_esc = st.n_esc;
-        self.n_raw = st.n_raw;
-        self.n_lits = st.n_lits;
-        self.acc = st.acc;
-        self.nacc = st.nacc;
-        self.overlap = st.overlap;
-        self.pos = pos;
-        self.rep = rep;
-    }
-
     /// Adds the literals after the last operation.
     pub(super) fn emit_literals(&mut self, lits: &'a [u8]) {
         self.tail = lits;
         self.pos += lits.len();
+    }
+
+    // The parsers add the common operations with fast, put_offset, put_bits, put_lits and
+    // put_match, which must stay inlined to save the calls, and leave the others to the emitters.
+
+    /// fast reports whether the plain literals src[from..base], and a match at offset that ends
+    /// at s, fit put_lits and put_match. Delta literals are rare, so they are left to the emitters.
+    #[inline(always)]
+    pub(super) fn fast(
+        &self,
+        src: &[u8],
+        from: usize,
+        base: usize,
+        s: usize,
+        offset: usize,
+    ) -> bool {
+        self.delta_div == 0
+            && base - from <= MAX_LONG
+            && src.len() - from >= MAX_LEN
+            && self.one_op(offset, s - base)
+    }
+
+    /// Reports whether put_match can add a match of length bytes at offset.
+    #[inline(always)]
+    pub(super) fn one_op(&self, offset: usize, length: usize) -> bool {
+        length <= MAX_LEN && (offset >= length || !self.no_overlap)
+            || length <= MAX_LONG && offset >= MAX_LEN
     }
 
     /// Adds the symbol of a match offset, and returns its raw bits and their count for put_bits.
@@ -787,6 +628,73 @@ impl<'a> Encoder<'a> {
         let k = n >> 5;
         self.n_raw += k << 2;
         (self.acc, self.nacc) = (acc >> ((k << 5) & 63), n & 31);
+    }
+
+    /// Adds the literal length ll, at most MAX_LONG, and returns the literal bit of the operation.
+    #[inline(always)]
+    pub(super) fn put_ll(&mut self, ll: usize) -> u8 {
+        // Operations with and without literals alternate unpredictably, so don't branch on it.
+        let n = ll.min(1);
+        self.s.ll[self.n_ll & (CHUNK_OPS - 1)] = ll.min(MAX_LEN + 1) as u8;
+        self.n_ll += n;
+        if ll > MAX_LEN {
+            self.s.esc[self.n_esc & (2 * CHUNK_OPS - 1)] = (ll - MAX_LEN - 1) as u8;
+            self.n_esc += 1;
+        }
+        (n as u8) << 1
+    }
+
+    /// Adds the ll plain literals at src[from..], where ll is at most MAX_LONG. src has at least
+    /// MAX_LEN bytes from from, so the literals, as long as src, have as much room after them.
+    #[inline(always)]
+    pub(super) fn put_lits(&mut self, src: &[u8], from: usize, ll: usize) {
+        let n = self.n_lits;
+        if ll > MAX_LEN {
+            self.s.buf[n..n + ll].copy_from_slice(&src[from..from + ll]);
+        } else {
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+            {
+                use core::arch::wasm32::{v128_load, v128_store};
+                debug_assert!(from + MAX_LEN <= src.len() && n + MAX_LEN <= self.s.buf.len());
+                // SAFETY: caller checked `fast()` (`src.len() - from >= MAX_LEN`), and
+                // `n <= from` with `s.buf.len() >= src.len()`, so both 32-byte spans are valid.
+                unsafe {
+                    let sp = src.as_ptr().add(from);
+                    let dp = self.s.buf.as_mut_ptr().add(n);
+                    let a = v128_load(sp.cast());
+                    let b = v128_load(sp.add(16).cast());
+                    v128_store(dp.cast(), a);
+                    v128_store(dp.add(16).cast(), b);
+                }
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
+            {
+                // An array copy inlines, where LLVM merges two copy_from_slice into one memcpy call.
+                let d: &mut [u8; MAX_LEN] = (&mut self.s.buf[n..n + MAX_LEN]).try_into().unwrap();
+                *d = src[from..from + MAX_LEN].try_into().unwrap();
+            }
+        }
+        self.n_lits += ll;
+        self.pos += ll;
+    }
+
+    /// Adds an operation with the literal and repeat bits t, and a match at offset that satisfies
+    /// one_op. The offset becomes the repeat offset. It returns whether the chunk is full.
+    #[inline(always)]
+    pub(super) fn put_match(&mut self, mut t: u8, offset: usize, length: usize) -> bool {
+        self.rep = offset;
+        if length > MAX_LEN {
+            self.s.esc[self.n_esc & (2 * CHUNK_OPS - 1)] = (length - MAX_LEN - 1) as u8;
+            self.n_esc += 1;
+            t |= ((MAX_LEN + 1) << 2) as u8;
+        } else {
+            t |= (length as u8) << 2;
+            self.overlap = self.overlap || offset < length;
+        }
+        self.s.tok[self.n_tok & (CHUNK_OPS - 1)] = t;
+        self.n_tok += 1;
+        self.pos += length;
+        self.n_tok == CHUNK_OPS
     }
 
     /// Adds plain literals, or with delta literals, both kinds for an operation with repeat

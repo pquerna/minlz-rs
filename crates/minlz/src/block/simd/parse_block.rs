@@ -81,7 +81,6 @@ impl<'a> Encoder<'a> {
         // SAFETY: src.len() > MIN_SAVING.
         let mut cv = unsafe { load64(src, s) };
         let mut repeat = 1;
-        let mut st = self.begin_fast();
         'outer: loop {
             let mut candidate;
             loop {
@@ -109,19 +108,15 @@ impl<'a> Encoder<'a> {
                     s += 4 + CHECK_REP;
                     // SAFETY: candidate < s <= src.len().
                     s = unsafe { match_fwd8(src, s, candidate) };
-                    if st.fast(src.len(), next_emit, base, s, repeat) {
-                        st.put_lits(src, next_emit, base - next_emit);
-                        let t = 1 | st.put_ll(base - next_emit);
-                        if st.put_match(t, repeat, s - base) {
-                            self.flush_fast(st, s, repeat);
+                    if self.fast(src, next_emit, base, s, repeat) {
+                        self.put_lits(src, next_emit, base - next_emit);
+                        let t = 1 | self.put_ll(base - next_emit);
+                        if self.put_match(t, repeat, s - base) {
                             self.end_chunk();
-                            st = self.begin_fast();
                         }
                     } else {
-                        self.flush_fast(st, next_emit, repeat);
                         self.emit_repeat_lits(&src[next_emit..base], s - base);
                         repeat = self.rep;
-                        st = self.begin_fast();
                     }
                     next_emit = s;
                     if s >= s_limit {
@@ -159,26 +154,22 @@ impl<'a> Encoder<'a> {
             let n = unsafe { match_back(src, s, candidate, candidate.min(s - next_emit)) };
             (candidate, s) = (candidate - n, s - n);
             let mut base = s;
-            let prev_rep = repeat;
             repeat = base - candidate;
             s += 4;
             candidate += 4;
             // SAFETY: candidate < s <= src.len().
             s = unsafe { match_fwd8(src, s, candidate) };
-            if st.fast(src.len(), next_emit, base, s, repeat) {
-                st.put_offset_bits(repeat);
-                st.put_lits(src, next_emit, base - next_emit);
-                let t = st.put_ll(base - next_emit);
-                if st.put_match(t, repeat, s - base) {
-                    self.flush_fast(st, s, repeat);
+            if self.fast(src, next_emit, base, s, repeat) {
+                let b = self.put_offset(repeat);
+                self.put_bits(b);
+                self.put_lits(src, next_emit, base - next_emit);
+                let t = self.put_ll(base - next_emit);
+                if self.put_match(t, repeat, s - base) {
                     self.end_chunk();
-                    st = self.begin_fast();
                 }
             } else {
-                self.flush_fast(st, next_emit, prev_rep);
                 self.emit_copy_lits(&src[next_emit..base], repeat, s - base);
                 repeat = self.rep;
-                st = self.begin_fast();
             }
 
             loop {
@@ -205,23 +196,19 @@ impl<'a> Encoder<'a> {
                 candidate += 4;
                 // SAFETY: candidate < s <= src.len().
                 s = unsafe { match_fwd8(src, s, candidate) };
-                if st.one_op(repeat, s - base) {
-                    st.put_offset_bits(repeat);
-                    if st.put_match(0, repeat, s - base) {
-                        self.flush_fast(st, s, repeat);
+                if self.one_op(repeat, s - base) {
+                    let b = self.put_offset(repeat);
+                    self.put_bits(b);
+                    if self.put_match(0, repeat, s - base) {
                         self.end_chunk();
-                        st = self.begin_fast();
                     }
                 } else {
-                    self.flush_fast(st, base, repeat);
                     self.emit_copy(repeat, s - base);
                     repeat = self.rep;
-                    st = self.begin_fast();
                 }
             }
         }
 
-        self.flush_fast(st, next_emit, repeat);
         if next_emit < src.len() {
             self.emit_literals(&src[next_emit..]);
         }

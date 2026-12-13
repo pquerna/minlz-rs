@@ -209,7 +209,10 @@ function main() {
       checkError(0, 'paired on');
       ts = performance.now();
       e.mlz_calib(PAIR_CALIB_HALF);
-      cal.push(ca + (performance.now() - ts));
+      const cb = performance.now() - ts;
+      // Use the faster half of the bracket so a one-sided OS preemption during
+      // mlz_calib cannot lower calOps and fake a decode_cal/encode_cal speedup.
+      cal.push(2 * Math.min(ca, cb));
       e.mlz_force(WASM_BITS);
       ts = performance.now();
       fn();

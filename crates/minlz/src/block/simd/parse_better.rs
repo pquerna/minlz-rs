@@ -82,7 +82,6 @@ impl<'a> Encoder<'a> {
         // SAFETY: src.len() > MIN_SAVING.
         let mut cv = unsafe { load64(src, s) };
         let mut repeat = 1;
-        let mut st = self.begin_fast();
 
         let max_off = better_max_off(src.len());
         'outer: loop {
@@ -164,35 +163,28 @@ impl<'a> Encoder<'a> {
             if length == MAX_LEN + 1 {
                 length -= 1;
             }
-            if !st.fast(src.len(), next_emit, base, base + length, offset) {
-                self.flush_fast(st, next_emit, repeat);
+            if !self.fast(src, next_emit, base, base + length, offset) {
                 if rep {
                     self.emit_repeat_lits(&src[next_emit..base], length);
                 } else {
                     self.emit_copy_lits(&src[next_emit..base], offset, length);
                 }
-                repeat = self.rep;
-                st = self.begin_fast();
             } else if rep {
-                st.put_lits(src, next_emit, base - next_emit);
-                let t = 1 | st.put_ll(base - next_emit);
-                repeat = offset;
-                if st.put_match(t, offset, length) {
-                    self.flush_fast(st, base + length, repeat);
+                self.put_lits(src, next_emit, base - next_emit);
+                let t = 1 | self.put_ll(base - next_emit);
+                if self.put_match(t, offset, length) {
                     self.end_chunk();
-                    st = self.begin_fast();
                 }
             } else {
-                st.put_offset_bits(offset);
-                st.put_lits(src, next_emit, base - next_emit);
-                let t = st.put_ll(base - next_emit);
-                repeat = offset;
-                if st.put_match(t, offset, length) {
-                    self.flush_fast(st, base + length, repeat);
+                let b = self.put_offset(offset);
+                self.put_bits(b);
+                self.put_lits(src, next_emit, base - next_emit);
+                let t = self.put_ll(base - next_emit);
+                if self.put_match(t, offset, length) {
                     self.end_chunk();
-                    st = self.begin_fast();
                 }
             }
+            repeat = self.rep;
             s = base + length;
             next_emit = s;
             if s >= s_limit {
@@ -234,7 +226,6 @@ impl<'a> Encoder<'a> {
             }
         }
 
-        self.flush_fast(st, next_emit, repeat);
         if next_emit < src.len() {
             self.emit_literals(&src[next_emit..]);
         }
