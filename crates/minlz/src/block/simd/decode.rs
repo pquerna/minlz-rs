@@ -28,26 +28,81 @@ use crate::block::format::get_uvarint;
 use crate::pivco;
 use crate::xxh3::Hasher;
 
+/// Direct-mapped table cache slots per stream (power of two). Keeping 16 slots per stream
+/// (80 * ~1.7 KB = ~138 KB per thread-local decoder, well inside L2) lets recurring tables
+/// across blocks and shuffled reads hit with zero unpacking, zero build, and zero table copy.
+const CACHE_SLOTS: usize = 16;
+
+struct TableSlot {
+    mode: u8,
+    raw: [u8; 128],
+    tab: pivco::Table,
+}
+
+impl Default for TableSlot {
+    fn default() -> Self {
+        TableSlot {
+            mode: 0,
+            raw: [0; 128],
+            tab: pivco::Table::default(),
+        }
+    }
+}
+
+/// Fast hash over `(mode, raw)` (valid serialized tables are 5..=128 bytes).
+#[inline(always)]
+fn hash_table_key(mode: usize, raw: &[u8]) -> usize {
+    let n = raw.len();
+    let p = raw.as_ptr();
+    let mut h = (mode as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    // SAFETY: valid table lengths are 5..=128 bytes, so n >= 4 always holds.
+    unsafe {
+        if n >= 8 {
+            h ^= p.cast::<u64>().read_unaligned();
+            h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            h ^= p.add(n - 8).cast::<u64>().read_unaligned();
+            h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+            if n > 16 {
+                h ^= p.add(n >> 1).cast::<u64>().read_unaligned();
+                h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            }
+        } else if n >= 4 {
+            let a = u64::from(p.cast::<u32>().read_unaligned());
+            let b = u64::from(p.add(n - 4).cast::<u32>().read_unaligned());
+            h ^= a | (b << 32);
+            h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        }
+    }
+    ((h ^ (h >> 32)) >> 24) as usize & (CACHE_SLOTS - 1)
+}
+
 /// The pivco decoder and the current table of each stream: what reading an entry needs.
 pub(super) struct Tables {
     pv: pivco::Decoder,
-    pub(super) tab: [pivco::Table; LITS + 1],
+    /// Per-stream direct-mapped cache of decoded tables, heap-allocated once per decoder.
+    cache: Box<[[TableSlot; CACHE_SLOTS]; LITS + 1]>,
+    /// Active cache slot index for each stream.
+    cur: [usize; LITS + 1],
     have: [bool; LITS + 1],
-    /// Last accepted serialized table (mode + raw bytes) per stream so repeated tables across
-    /// blocks hit before unpacking or expanding lengths.
-    last_mode: [u8; LITS + 1],
-    last_raw: [[u8; 128]; LITS + 1],
 }
 
 impl Default for Tables {
     fn default() -> Self {
         Tables {
             pv: pivco::Decoder::default(),
-            tab: core::array::from_fn(|_| pivco::Table::default()),
+            cache: Box::new(core::array::from_fn(|_| {
+                core::array::from_fn(|_| TableSlot::default())
+            })),
+            cur: [0; LITS + 1],
             have: [false; LITS + 1],
-            last_mode: [0; LITS + 1],
-            last_raw: [[0; 128]; LITS + 1],
         }
+    }
+}
+
+impl Tables {
+    #[cfg(test)]
+    pub(super) fn current(&self, k: usize) -> &pivco::Table {
+        &self.cache[k][self.cur[k]].tab
     }
 }
 
@@ -456,7 +511,9 @@ impl Tables {
                 return None;
             }
         }
-        self.pv.decode(&mut buf[..n], data, &self.tab[k]).ok()?;
+        self.pv
+            .decode(&mut buf[..n], data, &self.cache[k][self.cur[k]].tab)
+            .ok()?;
         Some((n, None))
     }
 
@@ -472,12 +529,12 @@ impl Tables {
                 .div_ceil(2)
         };
         let raw = b.get(..n)?;
-        // Fast path: identical serialized table to the last accepted one for stream k skips
-        // nibble unpacking, layout expansion, validation, and Table::build.
-        if self.last_mode[k] == mode as u8
-            && self.tab[k].valid()
-            && self.last_raw[k][..n] == *raw
-        {
+        // Fast path: direct-mapped per-stream cache hit skips nibble unpacking, layout expansion,
+        // validation, Table::build, and any table copy.
+        let slot_idx = hash_table_key(mode, raw);
+        let slot = &mut self.cache[k][slot_idx];
+        if slot.mode == mode as u8 && slot.tab.valid() && slot.raw[..n] == *raw {
+            self.cur[k] = slot_idx;
             self.have[k] = true;
             return Some(n);
         }
@@ -516,8 +573,8 @@ impl Tables {
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
             {
                 use core::arch::wasm32::{
-                    i8x16_add, i8x16_ne, i8x16_splat, i8x16_sub, i8x16_swizzle, u8x16_splat,
-                    v128_and, v128_load, v128_or, v128_store,
+                    i8x16_add, i8x16_eq, i8x16_splat, i8x16_sub, i8x16_swizzle, u8x16_splat,
+                    v128_andnot, v128_load, v128_or, v128_store,
                 };
                 let mut cl = [0u8; 32];
                 unpack(&mut cl, raw);
@@ -536,7 +593,7 @@ impl Tables {
                             let c = v128_load(cp.add(v).cast());
                             let x = i8x16_swizzle(cl0, c);
                             let inl = v128_load(ip.add(v).cast());
-                            let out = v128_and(i8x16_add(x, inl), i8x16_ne(x, zero));
+                            let out = v128_andnot(i8x16_add(x, inl), i8x16_eq(x, zero));
                             v128_store(lp.add(v).cast(), out);
                             v += 16;
                         }
@@ -551,7 +608,7 @@ impl Tables {
                                 i8x16_swizzle(cl1, i8x16_sub(c, s16)),
                             );
                             let inl = v128_load(ip.add(v).cast());
-                            let out = v128_and(i8x16_add(x, inl), i8x16_ne(x, zero));
+                            let out = v128_andnot(i8x16_add(x, inl), i8x16_eq(x, zero));
                             v128_store(lp.add(v).cast(), out);
                             v += 16;
                         }
@@ -571,11 +628,14 @@ impl Tables {
             }
         }
         // set_lengths_simd checks single-symbol length == 1 (and skips s2r outside tests).
-        if self.tab[k].set_lengths_simd(&lens, cfg!(test)).is_err() {
+        let slot = &mut self.cache[k][slot_idx];
+        if slot.tab.set_lengths_simd(&lens, cfg!(test)).is_err() {
+            slot.mode = 0;
             return None;
         }
-        self.last_mode[k] = mode as u8;
-        self.last_raw[k][..n].copy_from_slice(raw);
+        slot.mode = mode as u8;
+        slot.raw[..n].copy_from_slice(raw);
+        self.cur[k] = slot_idx;
         self.have[k] = true;
         Some(n)
     }

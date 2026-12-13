@@ -82,7 +82,7 @@ impl<'a> Encoder<'a> {
         let mut cv = unsafe { load64(src, s) };
         let mut repeat = 1;
         'outer: loop {
-            let mut candidate = 0;
+            let mut candidate;
             let mut is_rep = false;
             // Keep the inner search loop call-free so repeat/next_emit stay loop-invariant
             // without caller-saved spills in V8 TurboFan.

@@ -56,7 +56,7 @@ impl<'a> Encoder<'a> {
         let mut cv = unsafe { load64(src, s) };
         let mut repeat = 1;
         'outer: loop {
-            let mut candidate = 0;
+            let mut candidate;
             let mut is_rep = false;
             loop {
                 let next_s = s + ((s - next_emit) >> SKIP_LOG) + 5;
