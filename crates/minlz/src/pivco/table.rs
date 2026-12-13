@@ -74,6 +74,12 @@ impl Table {
     /// complete prefix code. A lone used symbol may have any length 1..=MAX_CODE_LEN.
     /// On error the table is invalid.
     pub fn set_lengths(&mut self, lens: &[u8; 256]) -> Result<(), Error> {
+        // Neighboring blocks of one kind of record split their symbols the same way, so the
+        // schedule is often already the one asked for: a 256-byte compare is a small fraction
+        // of a build, and the table is a pure function of the lengths.
+        if self.nsched != 0 && self.lens == *lens {
+            return Ok(());
+        }
         self.nsched = 0;
         // build reads lengths as 4 bits.
         let or = lens
