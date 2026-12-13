@@ -24,7 +24,6 @@
 use core::arch::wasm32::*;
 
 use super::generic_exec::{Kernels, exec_with};
-use super::generic_pack::nat_pack;
 use super::{
     FLAG_DST, OP_CC, OP_COPY, OP_CV, OP_NAT, OP_V128, OP_V512, OP_VV, Program, vert_split,
 };
@@ -314,16 +313,20 @@ fn pack8_swar(x: u64, d: usize) -> u64 {
 }
 
 /// SIMD128 + SWAR natural-layout packer for `2 <= d <= 7`: subtracts `base` and masks 16 codes
-/// per iteration in SIMD, then packs each 8-code half with `pack8_swar`.
+/// per iteration in SIMD, packs every 8-code group with `pack8_swar` (including the final
+/// groups near the end of `dst`), and packs the remaining `< 8` codes in a single `u64`.
 fn nat_pack_wasm(dst: &mut [u8], ranks: &[u8], d: u8, base: u8) {
     let n = ranks.len();
+    if n == 0 {
+        return;
+    }
     let du = usize::from(d);
+    let mask_u8 = ((1u32 << du) - 1) as u8;
     let bias = u8x16_splat(base);
-    let mask = u8x16_splat(((1u32 << du) - 1) as u8);
+    let mask = u8x16_splat(mask_u8);
     let (dp, rp) = (dst.as_mut_ptr(), ranks.as_ptr());
     let (mut i, mut o) = (0usize, 0usize);
-    // SAFETY: i + 16 <= n covers ld16; o + du + 8 <= dst.len() covers both 8-byte stores
-    // (the second store overwrites the 8-du padding bytes of the first).
+    // SAFETY: i + 16 <= n covers ld16; o + du + 8 <= dst.len() covers both 8-byte stores.
     unsafe {
         while i + 16 <= n && o + du + 8 <= dst.len() {
             let v = v128_and(u8x16_sub(ld16(rp.add(i)), bias), mask);
@@ -334,16 +337,31 @@ fn nat_pack_wasm(dst: &mut [u8], ranks: &[u8], d: u8, base: u8) {
             i += 16;
             o += 2 * du;
         }
-        if i + 8 <= n && o + 8 <= dst.len() {
+        while i + 8 <= n {
             let v = v128_and(u8x16_sub(v128_load64_zero(rp.add(i).cast()), bias), mask);
             let w0 = pack8_swar(i64x2_extract_lane::<0>(v) as u64, du);
-            dp.add(o).cast::<u64>().write_unaligned(w0.to_le());
+            if o + 8 <= dst.len() {
+                dp.add(o).cast::<u64>().write_unaligned(w0.to_le());
+            } else {
+                let bytes = w0.to_le_bytes();
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), dp.add(o), du);
+            }
             i += 8;
             o += du;
         }
-    }
-    if i < n {
-        nat_pack(&mut dst[o..], &ranks[i..], d, base);
+        let rem = n - i;
+        if rem > 0 {
+            let mut acc = 0u64;
+            let mut bit = 0u32;
+            for k in 0..rem {
+                let c = (*rp.add(i + k)).wrapping_sub(base) & mask_u8;
+                acc |= u64::from(c) << bit;
+                bit += du as u32;
+            }
+            let rem_bytes = dst.len() - o;
+            let bytes = acc.to_le_bytes();
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), dp.add(o), rem_bytes);
+        }
     }
 }
 
@@ -642,8 +660,9 @@ pub(super) unsafe fn exec_planned(p: &mut Program<'_>) -> Result<(), usize> {
 
 /// `CTAB[m]` are the lanes of the 8 ranks selected by mask `m`, in order, then 0x80 (which
 /// `i8x16_swizzle` turns into a zero), so one swizzle compacts one side of a step.
-const fn ctabs() -> [[u8; 16]; 256] {
-    let mut t = [[0x80u8; 16]; 256];
+/// Stored as 8 bytes per entry (2 KB total) and loaded via `v128_load64_zero`.
+const fn ctabs() -> [[u8; 8]; 256] {
+    let mut t = [[0x80u8; 8]; 256];
     let mut m = 0;
     while m < 256 {
         let (mut q, mut k) = (0, 0);
@@ -659,13 +678,16 @@ const fn ctabs() -> [[u8; 16]; 256] {
     t
 }
 
-pub(super) static CTAB: Row<256> = Row(ctabs());
+#[repr(C, align(16))]
+pub(super) struct Row8<const N: usize>(pub(super) [[u8; 8]; N]);
 
-/// The compaction index vector of mask `m`.
+pub(super) static CTAB: Row8<256> = Row8(ctabs());
+
+/// The compaction index vector of mask `m` (lanes 0..8 valid; lanes 8..16 unused).
 #[inline(always)]
 fn ctab(m: u8) -> v128 {
-    // SAFETY: the table holds 256 16-byte rows.
-    unsafe { ld16(CTAB.0[usize::from(m)].as_ptr()) }
+    // SAFETY: the table holds 256 8-byte rows.
+    unsafe { v128_load64_zero(CTAB.0[usize::from(m)].as_ptr().cast()) }
 }
 
 /// Writes the bitmap of `rank > thr` and returns how many ranks are above it.
@@ -708,14 +730,10 @@ pub(super) fn part_right(ranks: &[u8], right: &mut [u8], bm: &mut [u8], thr: u8)
             bmp.add(i >> 3).cast::<u16>().write_unaligned(bits.to_le());
             let (b0, b1) = (bits as u8, (bits >> 8) as u8);
             let c0 = i8x16_swizzle(v, ctab(b0));
-            wp.add(nr)
-                .cast::<u64>()
-                .write_unaligned(i64x2_extract_lane::<0>(c0) as u64);
+            v128_store64_lane::<0>(c0, wp.add(nr).cast());
             nr += b0.count_ones() as usize;
             let c1 = i8x16_swizzle(v, i8x16_add(ctab(b1), eight));
-            wp.add(nr)
-                .cast::<u64>()
-                .write_unaligned(i64x2_extract_lane::<0>(c1) as u64);
+            v128_store64_lane::<0>(c1, wp.add(nr).cast());
             nr += b1.count_ones() as usize;
             i += 16;
         }
@@ -724,9 +742,7 @@ pub(super) fn part_right(ranks: &[u8], right: &mut [u8], bm: &mut [u8], thr: u8)
             let bits = i8x16_bitmask(u8x16_gt(v, t)) as u8;
             *bmp.add(i >> 3) = bits;
             let c = i8x16_swizzle(v, ctab(bits));
-            wp.add(nr)
-                .cast::<u64>()
-                .write_unaligned(i64x2_extract_lane::<0>(c) as u64);
+            v128_store64_lane::<0>(c, wp.add(nr).cast());
             nr += bits.count_ones() as usize;
             i += 8;
         }
@@ -753,24 +769,16 @@ pub(super) fn part_full(ranks: &mut [u8], right: &mut [u8], bm: &mut [u8], thr: 
             let (b0, b1) = (bits as u8, (bits >> 8) as u8);
             let (pc0, pc1) = (b0.count_ones() as usize, b1.count_ones() as usize);
             let r0 = i8x16_swizzle(v, ctab(b0));
-            wp.add(nr)
-                .cast::<u64>()
-                .write_unaligned(i64x2_extract_lane::<0>(r0) as u64);
+            v128_store64_lane::<0>(r0, wp.add(nr).cast());
             nr += pc0;
             let r1 = i8x16_swizzle(v, i8x16_add(ctab(b1), eight));
-            wp.add(nr)
-                .cast::<u64>()
-                .write_unaligned(i64x2_extract_lane::<0>(r1) as u64);
+            v128_store64_lane::<0>(r1, wp.add(nr).cast());
             nr += pc1;
             let l0 = i8x16_swizzle(v, ctab(!b0));
-            rp.add(nl)
-                .cast::<u64>()
-                .write_unaligned(i64x2_extract_lane::<0>(l0) as u64);
+            v128_store64_lane::<0>(l0, rp.add(nl).cast());
             nl += 8 - pc0;
             let l1 = i8x16_swizzle(v, i8x16_add(ctab(!b1), eight));
-            rp.add(nl)
-                .cast::<u64>()
-                .write_unaligned(i64x2_extract_lane::<0>(l1) as u64);
+            v128_store64_lane::<0>(l1, rp.add(nl).cast());
             nl += 8 - pc1;
             i += 16;
         }
@@ -780,13 +788,9 @@ pub(super) fn part_full(ranks: &mut [u8], right: &mut [u8], bm: &mut [u8], thr: 
             *bmp.add(i >> 3) = bits;
             let pc = bits.count_ones() as usize;
             let c = i8x16_swizzle(v, ctab(bits));
-            wp.add(nr)
-                .cast::<u64>()
-                .write_unaligned(i64x2_extract_lane::<0>(c) as u64);
+            v128_store64_lane::<0>(c, wp.add(nr).cast());
             let l = i8x16_swizzle(v, ctab(!bits));
-            rp.add(nl)
-                .cast::<u64>()
-                .write_unaligned(i64x2_extract_lane::<0>(l) as u64);
+            v128_store64_lane::<0>(l, rp.add(nl).cast());
             nr += pc;
             nl += 8 - pc;
             i += 8;

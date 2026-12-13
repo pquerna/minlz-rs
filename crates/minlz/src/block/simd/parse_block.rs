@@ -94,7 +94,6 @@ impl<'a> Encoder<'a> {
                 let candidate2 = table[hash1].get();
                 table[hash0] = E::new(s);
                 table[hash1] = E::new(s + 1);
-                let hash2 = hash6(cv >> 16, table_bits) as usize;
 
                 // SAFETY: s + 4 <= next_s <= s_limit, and the repeat offset is at most the output,
                 // so at most s.
@@ -131,6 +130,7 @@ impl<'a> Encoder<'a> {
                 if cv as u32 == unsafe { load32(src, candidate) } {
                     break;
                 }
+                let hash2 = hash6(cv >> 16, table_bits) as usize;
                 candidate = table[hash2].get();
                 // SAFETY: as candidate.
                 if (cv >> 8) as u32 == unsafe { load32(src, candidate2) } {

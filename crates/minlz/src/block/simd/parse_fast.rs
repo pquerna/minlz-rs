@@ -70,9 +70,6 @@ impl<'a> Encoder<'a> {
                 let candidate2 = table[hash1].get();
                 table[hash0] = E::new(s);
                 table[hash1] = E::new(s + 1);
-                // SAFETY: as cv1.
-                let cv2 = unsafe { load64(src, s + 2) };
-                let hash2 = hash8(cv2, table_bits) as usize;
 
                 // SAFETY: as cv1; the repeat offset is at most the output, so at most s.
                 if cv1 as u32 == unsafe { load32(src, s - repeat + CHECK_REP) } {
@@ -107,6 +104,9 @@ impl<'a> Encoder<'a> {
                 if cv == unsafe { load64(src, candidate) } {
                     break;
                 }
+                // SAFETY: as cv1.
+                let cv2 = unsafe { load64(src, s + 2) };
+                let hash2 = hash8(cv2, table_bits) as usize;
                 candidate = table[hash2].get();
                 // SAFETY: as candidate.
                 if cv1 == unsafe { load64(src, candidate2) } {

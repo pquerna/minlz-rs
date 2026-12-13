@@ -1592,11 +1592,73 @@ fn limited_lens(w: &[u64], lim: &[u8], l: &mut [u8]) {
     // At level lev, sum(cur) <= (max_lim - lev + 1) * sum <= 12 * sum, so sum <= u32::MAX / 16
     // guarantees zero u32 overflow (always true for all <= 8 MiB blocks).
     if sum <= (u32::MAX / 16) as u64 && min_lim >= 1 {
-        let mut ws32 = [0u32; 24];
-        for i in 0..n {
-            ws32[i] = ws[i] as u32;
+        // Fast O(n) two-queue Huffman (leaves win ties, matching package-merge's minimum-variance
+        // tie-breaking). Whenever every resulting length satisfies depth[i] <= ls[i], the
+        // unconstrained tie-broken optimal tree is mathematically identical to package-merge
+        // (removing unavailable coins at levels > depth[i] cannot make any other tree better or
+        // break ties differently), skipping the O(max_lim * n) package-merge tables completely.
+        use core::mem::MaybeUninit;
+        let mut nf: [MaybeUninit<u32>; 47] = [MaybeUninit::uninit(); 47];
+        let mut par: [MaybeUninit<u8>; 47] = [MaybeUninit::uninit(); 47];
+        // SAFETY: n <= 24 so 2*n - 1 <= 47; every slot read was written earlier.
+        unsafe {
+            for i in 0..n {
+                nf.get_unchecked_mut(i).write(*ws.get_unchecked(i) as u32);
+            }
+            let (mut li, mut ih, mut ni) = (0usize, n, n);
+            for _ in 0..n - 1 {
+                let a = if li < n
+                    && (ih == ni
+                        || nf.get_unchecked(li).assume_init()
+                            <= nf.get_unchecked(ih).assume_init())
+                {
+                    li += 1;
+                    li - 1
+                } else {
+                    ih += 1;
+                    ih - 1
+                };
+                let b = if li < n
+                    && (ih == ni
+                        || nf.get_unchecked(li).assume_init()
+                            <= nf.get_unchecked(ih).assume_init())
+                {
+                    li += 1;
+                    li - 1
+                } else {
+                    ih += 1;
+                    ih - 1
+                };
+                let s = nf.get_unchecked(a).assume_init() + nf.get_unchecked(b).assume_init();
+                nf.get_unchecked_mut(ni).write(s);
+                par.get_unchecked_mut(a).write(ni as u8);
+                par.get_unchecked_mut(b).write(ni as u8);
+                ni += 1;
+            }
+            let mut dep: [MaybeUninit<u8>; 47] = [MaybeUninit::uninit(); 47];
+            dep.get_unchecked_mut(ni - 1).write(0);
+            for i in (0..ni - 1).rev() {
+                let p = *par.get_unchecked(i).assume_init_ref() as usize;
+                let d = dep.get_unchecked(p).assume_init() + 1;
+                dep.get_unchecked_mut(i).write(d);
+            }
+            let mut fits = true;
+            for i in 0..n {
+                if dep.get_unchecked(i).assume_init() > *ls.get_unchecked(i) {
+                    fits = false;
+                    break;
+                }
+            }
+            if fits {
+                for i in 0..n {
+                    *l.get_unchecked_mut(*sym.get_unchecked(i) as usize) =
+                        dep.get_unchecked(i).assume_init();
+                }
+                return;
+            }
+            let ws32 = core::slice::from_raw_parts(nf.as_ptr().cast::<u32>(), n);
+            limited_lens_pm_u32(n, max_lim, min_lim, &sym, ws32, &ls, l);
         }
-        limited_lens_pm_u32(n, max_lim, min_lim, &sym, &ws32, &ls, l);
     } else {
         limited_lens_pm_u64(n, max_lim, &sym, &ws, &ls, l);
     }
@@ -1604,12 +1666,13 @@ fn limited_lens(w: &[u64], lim: &[u8], l: &mut [u8]) {
 
 /// 32-bit package-merge for [`limited_lens`]: uses 32-bit weights, skips `ls[i] < lev` filtering
 /// whenever `lev <= min_lim`, and merges `lev == 1` directly into `l` without storing `items[1]`.
+#[cold]
 fn limited_lens_pm_u32(
     n: usize,
     max_lim: u8,
     min_lim: u8,
     sym: &[u8; 24],
-    ws: &[u32; 24],
+    ws: &[u32],
     ls: &[u8; 24],
     l: &mut [u8],
 ) {
