@@ -115,18 +115,23 @@ pub(crate) fn off_stats(b: &[u8]) -> (usize, usize, bool) {
 }
 
 // ---------------------------------------------------------------------------------------
-// Operation loop.
+// Operation loops.
 
-use super::decode::Chunk;
 use super::{MAX_LEN, OFF_TAB};
 
-/// Returns the `nb` raw bits of `raw` at bit `pos`.
-#[inline(always)]
-unsafe fn raw_bits(raw: *const u8, pos: usize, nb: usize) -> usize {
-    // SAFETY: the caller guarantees 8 readable bytes from byte pos >> 3.
-    let v = unsafe { core::ptr::read_unaligned(raw.add(pos >> 3).cast::<u64>()) };
-    ((v >> (pos & 7)) & ((1 << nb) - 1)) as usize
-}
+/// [`OFF_TAB`] packed for the wasm loops: raw-bit mask in the low 32 bits, bit count in bits
+/// 32..40, base offset in bits 40..64. Saves the `(1 << nb) - 1` shift/sub per operation.
+static OFF_TAB_WASM: [u64; 256] = {
+    let mut t = [0u64; 256];
+    let mut s = 0;
+    while s < 256 {
+        let v = OFF_TAB[s] as u64;
+        let nb = v >> 24;
+        t[s] = ((1u64 << nb) - 1) | (nb << 32) | ((v & 0xffffff) << 40);
+        s += 1;
+    }
+    t
+};
 
 /// Copies 32 bytes, both halves loaded before either is stored, as the portable loop's
 /// `load256`/`store256` pair does: overlapping matches need every source byte of a step to be
@@ -141,31 +146,129 @@ unsafe fn copy32(dst: *mut u8, src: *const u8) {
     }
 }
 
-/// Runs the first `n` operations of `c`, which has neither delta literals nor the no-overlap
-/// flag, as [`exec_go`](super::exec::exec_go) does, through raw pointers.
-///
-/// The portable loop indexes slices so a broken memory rule panics; the rules in
-/// [`exec`](super::exec) already guarantee the slack the vector tiers rely on, so a tier that
-/// checks them once per chunk can drop the per-operation bounds checks, which also keeps them
-/// from blocking hoists.
+/// Adds 32 delta-reference bytes at `dst - r` (with `r < 32`) to `(a, b)` and stores to `dst`.
+#[cold]
+#[inline(never)]
+unsafe fn store_delta_short(dst: *mut u8, r: usize, a: v128, b: v128) {
+    let mut lv = [0u8; 32];
+    // SAFETY: r <= d (so dst - r is in bounds), and dst has 32 writable bytes (rule 1).
+    unsafe {
+        v128_store(lv.as_mut_ptr().cast(), a);
+        v128_store(lv.as_mut_ptr().add(16).cast(), b);
+        let rs = dst.sub(r);
+        let period = r.max(1);
+        let mut k = 0;
+        for v in &mut lv {
+            *v = v.wrapping_add(*rs.add(k));
+            k += 1;
+            if k == period {
+                k = 0;
+            }
+        }
+        copy32(dst, lv.as_ptr());
+    }
+}
+
+/// Copies the remaining `32..ll` literals of an escaped literal run (`ll == 33 + esc`).
+#[cold]
+#[inline(never)]
+unsafe fn copy_lit_long(dst: *mut u8, lits: *const u8, escp: *const u8, gi: &mut usize) -> usize {
+    // SAFETY: the caller's stream counts cover esc[*gi], and rules 1 & 2 cover the 32-byte copies.
+    unsafe {
+        let e = *escp.add(*gi) as usize;
+        *gi += 1;
+        let ll = (MAX_LEN + 1) + e;
+        let mut j = 32;
+        while j < ll {
+            copy32(dst.add(j), lits.add(j));
+            j += 32;
+        }
+        ll
+    }
+}
+
+/// Copies the remaining `32..ml` bytes of an escaped flat match (`r >= 32`).
+#[cold]
+#[inline(never)]
+unsafe fn copy_match_long_flat(
+    dst: *mut u8,
+    src: *const u8,
+    escp: *const u8,
+    gi: &mut usize,
+) -> usize {
+    // SAFETY: rules 1 & 4 cover the 32-byte copies; r >= 32 so forward 32-byte copies match.
+    unsafe {
+        let e = *escp.add(*gi) as usize;
+        *gi += 1;
+        let ml = (MAX_LEN + 1) + e;
+        let mut j = 32;
+        while j < ml {
+            copy32(dst.add(j), src.add(j));
+            j += 32;
+        }
+        ml
+    }
+}
+
+/// Slow path of non-flat match copy: escaped match lengths (`ml > 32`) or overlapping matches
+/// (`r < ml`). Matches `exec_go` byte-for-byte including setting `err = 1` on `ml > 32 && r < 32`.
+#[cold]
+#[inline(never)]
+unsafe fn copy_match_slow(
+    dst: *mut u8,
+    r: usize,
+    mut ml: usize,
+    escp: *const u8,
+    gi: &mut usize,
+    err: &mut usize,
+) -> usize {
+    // SAFETY: r <= d keeps src in dst; rules 1 & 3 cover esc and dst writes.
+    unsafe {
+        if ml > MAX_LEN {
+            ml += *escp.add(*gi) as usize;
+            *gi += 1;
+            if r < MAX_LEN {
+                *err = 1;
+            }
+        }
+        let src = dst.sub(r);
+        if r < ml.min(MAX_LEN) {
+            for j in 0..ml {
+                *dst.add(j) = *src.add(j);
+            }
+        } else {
+            let mut j = 0;
+            while j < ml {
+                copy32(dst.add(j), src.add(j));
+                j += 32;
+            }
+        }
+        ml
+    }
+}
+
+/// Runs `n` operations through raw pointers, specialized on `DELTA` and `FLAT`.
 ///
 /// # Safety
 ///
-/// As for [`Tier::exec`](super::exec::Tier::exec): the caller keeps memory rules 1 and 2 and
-/// passes a `c` whose counts are at least what its first `n` tokens read.
-pub(super) unsafe fn exec(dst: &mut [u8], lits: &[u8], c: &Chunk, n: usize, st: &mut [usize; 4]) {
+/// As for [`ExecFlatFn`](super::exec::ExecFlatFn); `pos` is 0 when `!FLAT`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn exec_loop<const DELTA: bool, const FLAT: bool>(
+    dst: *mut u8,
+    lits: *const u8,
+    tokp: *const u8,
+    llp: *const u8,
+    offp: *const u8,
+    rawp: *const u8,
+    escp: *const u8,
+    n: usize,
+    mut pos: usize,
+    st: &mut [usize; 4],
+) {
     let (mut d, mut l, mut last) = (st[0], st[1], st[2]);
-    let (mut li, mut oi, mut gi, mut pos) = (0, 0, 0, 0);
-    let (dp, lp) = (dst.as_mut_ptr(), lits.as_ptr());
-    let (tokp, llp, offp, escp, rawp) = (
-        c.tok.as_ptr(),
-        c.ll.as_ptr(),
-        c.offc.as_ptr(),
-        c.esc.as_ptr(),
-        c.raw.as_ptr(),
-    );
-    // SAFETY: the caller's counts cover every stream read below, and rules 1 and 2 cover the
-    // copies' read and write slack; the cursors stay inside dst and lits.
+    let (mut li, mut oi, mut gi) = (0usize, 0usize, 0usize);
+    // SAFETY: the caller checked c.readable() and keeps memory rules 1 and 2.
     unsafe {
         for k in 0..n {
             let t = *tokp.add(k);
@@ -173,48 +276,128 @@ pub(super) unsafe fn exec(dst: &mut [u8], lits: &[u8], c: &Chunk, n: usize, st: 
             let nrep = (t as usize & 1) ^ 1;
             let mut ll = *llp.add(li) as usize & lit.wrapping_neg();
             li += lit;
-            let ot = *OFF_TAB.get_unchecked(*offp.add(oi) as usize);
+            let ot = *OFF_TAB_WASM.get_unchecked(*offp.add(oi) as usize);
             oi += nrep;
-            let nb = (ot >> 24) as usize;
-            let o = (ot & 0xffffff) as usize + raw_bits(rawp, pos, nb);
+            let nb = ((ot >> 32) & 0xff) as usize;
+            let rw = rawp.add(pos >> 3).cast::<u64>().read_unaligned() >> (pos & 7);
+            let o = (ot >> 40) as usize + ((rw as u32 & ot as u32) as usize);
             pos += nb & nrep.wrapping_neg();
-            copy32(dp.add(d), lp.add(l));
-            if ll > MAX_LEN {
-                ll += *escp.add(gi) as usize;
-                gi += 1;
-                let mut j = 32;
-                while j < ll {
-                    copy32(dp.add(d + j), lp.add(l + j));
-                    j += 32;
+
+            let (la, lb) = (ld16(lits.add(l)), ld16(lits.add(l + 16)));
+            if DELTA {
+                let r = if FLAT {
+                    last.max(MAX_LEN).min(d)
+                } else {
+                    last.min(d)
+                };
+                if FLAT || r >= MAX_LEN {
+                    let rf = dst.add(d - r);
+                    v128_store(dst.add(d).cast(), i8x16_add(la, ld16(rf)));
+                    v128_store(dst.add(d + 16).cast(), i8x16_add(lb, ld16(rf.add(16))));
+                } else {
+                    store_delta_short(dst.add(d), r, la, lb);
                 }
+            } else {
+                v128_store(dst.add(d).cast(), la);
+                v128_store(dst.add(d + 16).cast(), lb);
+            }
+            if ll > MAX_LEN {
+                ll = copy_lit_long(dst.add(d), lits.add(l), escp, &mut gi);
             }
             d += ll;
             l += ll;
             if nrep != 0 {
                 last = o;
             }
-            let r = last.min(d);
             let mut ml = (t >> 2) as usize;
-            if ml > MAX_LEN {
-                ml += *escp.add(gi) as usize;
-                gi += 1;
-                if r < MAX_LEN {
-                    st[3] = 1;
-                }
-            }
-            if r < ml.min(MAX_LEN) {
-                for j in 0..ml {
-                    *dp.add(d + j) = *dp.add(d - r + j);
+            if FLAT {
+                let r = last.max(ml.min(MAX_LEN)).min(d);
+                let dp = dst.add(d);
+                let sp = dst.add(d - r);
+                copy32(dp, sp);
+                if ml > MAX_LEN {
+                    ml = copy_match_long_flat(dp, sp, escp, &mut gi);
                 }
             } else {
-                let mut j = 0;
-                while j < ml.max(1) {
-                    copy32(dp.add(d + j), dp.add(d - r + j));
-                    j += 32;
+                let r = last.min(d);
+                if ml <= MAX_LEN && r >= ml {
+                    copy32(dst.add(d), dst.add(d - r));
+                } else {
+                    ml = copy_match_slow(dst.add(d), r, ml, escp, &mut gi, &mut st[3]);
                 }
             }
             d += ml;
         }
     }
     st[..3].copy_from_slice(&[d, l, last]);
+}
+
+/// Runs the first `n` operations of a chunk (non-flat, plain literals).
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn exec_wasm(
+    dst: *mut u8,
+    lits: *const u8,
+    tok: *const u8,
+    ll: *const u8,
+    offc: *const u8,
+    raw: *const u8,
+    esc: *const u8,
+    n: usize,
+    st: &mut [usize; 4],
+) {
+    // SAFETY: as the caller guarantees.
+    unsafe { exec_loop::<false, false>(dst, lits, tok, ll, offc, raw, esc, n, 0, st) }
+}
+
+/// Runs the first `n` operations of a chunk (non-flat, delta literals).
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn exec_delta_wasm(
+    dst: *mut u8,
+    lits: *const u8,
+    tok: *const u8,
+    ll: *const u8,
+    offc: *const u8,
+    raw: *const u8,
+    esc: *const u8,
+    n: usize,
+    st: &mut [usize; 4],
+) {
+    // SAFETY: as the caller guarantees.
+    unsafe { exec_loop::<true, false>(dst, lits, tok, ll, offc, raw, esc, n, 0, st) }
+}
+
+/// Runs `n` operations of a flat chunk from bit `pos` of `raw` (plain literals).
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn exec_flat_wasm(
+    dst: *mut u8,
+    lits: *const u8,
+    tok: *const u8,
+    ll: *const u8,
+    offc: *const u8,
+    raw: *const u8,
+    esc: *const u8,
+    n: usize,
+    pos: usize,
+    st: &mut [usize; 4],
+) {
+    // SAFETY: as the caller guarantees.
+    unsafe { exec_loop::<false, true>(dst, lits, tok, ll, offc, raw, esc, n, pos, st) }
+}
+
+/// Runs `n` operations of a flat chunk from bit `pos` of `raw` (delta literals).
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn exec_flat_delta_wasm(
+    dst: *mut u8,
+    lits: *const u8,
+    tok: *const u8,
+    ll: *const u8,
+    offc: *const u8,
+    raw: *const u8,
+    esc: *const u8,
+    n: usize,
+    pos: usize,
+    st: &mut [usize; 4],
+) {
+    // SAFETY: as the caller guarantees.
+    unsafe { exec_loop::<true, true>(dst, lits, tok, ll, offc, raw, esc, n, pos, st) }
 }

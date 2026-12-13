@@ -414,11 +414,13 @@ impl Tier {
             #[cfg(not(all(target_arch = "aarch64", target_endian = "little", not(miri))))]
             Tier::NeonBatch | Tier::Neon => exec_go(dst, lits, c, n, st),
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
-            Tier::Wasm if !c.delta && !c.flat => {
+            Tier::Wasm => {
+                use super::exec_wasm::{exec_delta_wasm, exec_wasm};
+                let f: ExecFn = if c.delta { exec_delta_wasm } else { exec_wasm };
                 // SAFETY: the caller keeps the CPU and memory rules (see # Safety).
-                unsafe { super::exec_wasm::exec(dst, lits, c, n, st) }
+                unsafe { exec_vec(f, dst, lits, c, n, st) }
             }
-            // Delta literals and the no-overlap flag still run the portable loop.
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
             Tier::Wasm => exec_go(dst, lits, c, n, st),
             Tier::Go => exec_go(dst, lits, c, n, st),
         }
@@ -486,6 +488,18 @@ impl Tier {
             }
             #[cfg(not(all(target_arch = "aarch64", target_endian = "little", not(miri))))]
             Tier::NeonBatch | Tier::Neon => exec_flat_go(dst, lits, c, k0, k, cur, st),
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+            Tier::Wasm => {
+                use super::exec_wasm::{exec_flat_delta_wasm, exec_flat_wasm};
+                let f: ExecFlatFn = if c.delta {
+                    exec_flat_delta_wasm
+                } else {
+                    exec_flat_wasm
+                };
+                // SAFETY: as in exec.
+                unsafe { exec_flat_vec(f, dst, lits, c, k0, k, cur, st) }
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
             Tier::Wasm => exec_flat_go(dst, lits, c, k0, k, cur, st),
             Tier::Go => exec_flat_go(dst, lits, c, k0, k, cur, st),
         }
