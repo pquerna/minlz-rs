@@ -62,6 +62,7 @@ unsafe fn zero_256_ptr(p: *mut u8) {
 /// array when the unlimited Huffman tree is deeper than 63, where these are still a
 /// complete code.
 pub fn build_lengths(hist: &[u64], lens: &mut [u8; 256]) -> bool {
+    assert!(hist.len() <= 256, "pivco: histogram length exceeds 256");
     // SAFETY: `lens` is a valid 256-byte buffer.
     unsafe {
         zero_256_ptr(lens.as_mut_ptr());

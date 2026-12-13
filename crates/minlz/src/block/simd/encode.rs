@@ -26,7 +26,9 @@ use super::{
     LL, MAX_CHUNKS, MAX_LEN, MAX_LIT_BLOCKS, MIN_SAVING, OFFC, TOK, hash_table_key, raw_table_eq,
 };
 use crate::block::format::{put_uvarint, put_uvarint_at};
-use crate::block::load_store::{load8, load64};
+use crate::block::load_store::load8;
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
+use crate::block::load_store::load64;
 use crate::pivco;
 
 /// Go's `LevelSuperFastSIMD` and the other int levels of [`encode_block_simd`].
@@ -369,7 +371,6 @@ pub(crate) fn encode_block_simd(dst: &mut [u8], src: &[u8], level: i32) -> usize
 #[inline(always)]
 pub(super) unsafe fn match_at(src: &[u8], a: usize, b: usize) -> usize {
     debug_assert!(b < a && a <= src.len());
-    let mut n = 0;
     // 16 bytes a step on wasm: `i8x16_bitmask` of the compare gives the first differing lane
     // directly, where the 8-byte form needs xor then a count of trailing zeros.
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
@@ -410,23 +411,26 @@ pub(super) unsafe fn match_at(src: &[u8], a: usize, b: usize) -> usize {
                 ap = ap.add(1);
                 bp = bp.add(1);
             }
-            return ap.offset_from(a0) as usize;
+            ap.offset_from(a0) as usize
         }
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
-    while a + n + 8 <= src.len() {
-        // SAFETY: b < a.
-        let diff = unsafe { load64(src, a + n) ^ load64(src, b + n) };
-        if diff != 0 {
-            return n + (diff.trailing_zeros() >> 3) as usize;
+    {
+        let mut n = 0;
+        while a + n + 8 <= src.len() {
+            // SAFETY: b < a.
+            let diff = unsafe { load64(src, a + n) ^ load64(src, b + n) };
+            if diff != 0 {
+                return n + (diff.trailing_zeros() >> 3) as usize;
+            }
+            n += 8;
         }
-        n += 8;
+        // SAFETY: as above.
+        while a + n < src.len() && unsafe { load8(src, a + n) == load8(src, b + n) } {
+            n += 1;
+        }
+        n
     }
-    // SAFETY: as above.
-    while a + n < src.len() && unsafe { load8(src, a + n) == load8(src, b + n) } {
-        n += 1;
-    }
-    n
 }
 
 /// Extends a match from `(s, candidate)` forward in 8-byte steps while `s + 8 <= src.len()`,
@@ -436,7 +440,7 @@ pub(super) unsafe fn match_at(src: &[u8], a: usize, b: usize) -> usize {
 /// # Safety
 /// `candidate < s <= src.len()` must hold.
 #[inline(always)]
-pub(super) unsafe fn match_fwd8(src: &[u8], mut s: usize, mut candidate: usize) -> usize {
+pub(super) unsafe fn match_fwd8(src: &[u8], s: usize, candidate: usize) -> usize {
     debug_assert!(candidate < s && s <= src.len());
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
     {
@@ -470,20 +474,23 @@ pub(super) unsafe fn match_fwd8(src: &[u8], mut s: usize, mut candidate: usize) 
                 }
                 sp = sp.add(8);
             }
-            return sp.offset_from(p) as usize;
+            sp.offset_from(p) as usize
         }
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
-    while s + 8 <= src.len() {
-        // SAFETY: candidate < s and s + 8 <= src.len().
-        let diff = unsafe { load64(src, s) ^ load64(src, candidate) };
-        if diff != 0 {
-            return s + (diff.trailing_zeros() as usize >> 3);
+    {
+        let (mut s, mut candidate) = (s, candidate);
+        while s + 8 <= src.len() {
+            // SAFETY: candidate < s and s + 8 <= src.len().
+            let diff = unsafe { load64(src, s) ^ load64(src, candidate) };
+            if diff != 0 {
+                return s + (diff.trailing_zeros() as usize >> 3);
+            }
+            s += 8;
+            candidate += 8;
         }
-        s += 8;
-        candidate += 8;
+        s
     }
-    s
 }
 
 /// Returns how many bytes match before src[a] and src[b], at most max: the back-extension of
@@ -1288,14 +1295,16 @@ fn lit_bits(h: &[u64; 256], n: usize, table_bits: usize) -> usize {
 /// `simdEntropyBits`). log2 is within -1.88 and +0.5 of 256*log2, so n*log2(n) - sum(f*log2(f)) in
 /// 1/256 bits, as lit_bits computes it, is at most 2.38n above 256 times the entropy.
 fn entropy_bits(h: &[u64], n: usize) -> usize {
-    let mut e = (n * log2_u32(n as u32)) as isize - (5 * n).div_ceil(2) as isize;
-    if n <= u32::MAX as usize {
+    let e = if n <= u32::MAX as usize {
+        let mut e = (n * log2_u32(n as u32)) as isize - (5 * n).div_ceil(2) as isize;
         for &f in h {
             if f > 1 {
                 e -= (f as usize * log2_u32(f as u32)) as isize;
             }
         }
+        e
     } else {
+        let mut e = (n * log2(n as u64)) as isize - (5 * n).div_ceil(2) as isize;
         for &f in h {
             if f > 1 {
                 let l = if f <= u32::MAX as u64 {
@@ -1306,7 +1315,8 @@ fn entropy_bits(h: &[u64], n: usize) -> usize {
                 e -= (f as usize * l) as isize;
             }
         }
-    }
+        e
+    };
     (e.max(0) >> 8) as usize
 }
 
@@ -1734,10 +1744,10 @@ fn flag_lens_4(w: &[u64; 4], out: &mut [u8; 4]) -> u8 {
     let mut sym = [0u8; 4];
     let mut ws = [0u64; 4];
     let mut n = 0usize;
-    for i in 0..4 {
-        if w[i] > 0 {
+    for (i, &wi) in w.iter().enumerate() {
+        if wi > 0 {
             sym[n] = i as u8;
-            ws[n] = w[i];
+            ws[n] = wi;
             n += 1;
         }
     }

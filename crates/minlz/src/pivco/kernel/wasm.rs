@@ -750,14 +750,16 @@ pub(super) fn pack(dst: &mut [u8], ranks: &[u8], d: u8, base: u8) {
     let du = usize::from(d);
     let dst = &mut dst[..(n * du).div_ceil(8)];
     let (n512, n128) = vert_split(n, d);
+    let (dst512, dst) = dst.split_at_mut(n512 * du / 8);
     if n512 > 0 {
-        vert_pack(dst, &ranks[..n512], d, base, 64);
+        vert_pack(dst512, &ranks[..n512], d, base, 64);
     }
-    let (dst, ranks) = (&mut dst[n512 * du / 8..], &ranks[n512..]);
+    let ranks = &ranks[n512..];
+    let (dst128, dst_nat) = dst.split_at_mut(n128 * du / 8);
     if n128 > 0 {
-        vert_pack(dst, &ranks[..n128], d, base, 16);
+        vert_pack(dst128, &ranks[..n128], d, base, 16);
     }
-    nat_pack_wasm(&mut dst[n128 * du / 8..], &ranks[n128..], d, base);
+    nat_pack_wasm(dst_nat, &ranks[n128..], d, base);
 }
 
 fn vert_pack(dst: &mut [u8], ranks: &[u8], d: u8, base: u8, ln: usize) {
@@ -796,10 +798,9 @@ fn vert_pack_d<const D: usize>(dst: &mut [u8], ranks: &[u8], base: u8, ln: usize
                 for j in 0..D {
                     let mut acc = i8x16_splat(0);
                     let mut first = true;
-                    for s in 0..8 {
+                    for (s, &c) in codes.iter().enumerate() {
                         let sh = (s * D) as i32 - (8 * j) as i32;
                         if sh > -(D as i32) && sh < 8 {
-                            let c = codes[s];
                             let v = if sh == 0 {
                                 c
                             } else if sh > 0 {

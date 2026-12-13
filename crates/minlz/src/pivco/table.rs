@@ -170,6 +170,7 @@ impl Table {
     /// Variant of [`Table::set_lengths`] for the MinLZ SIMD decoder: rejects a lone symbol
     /// whose length is not 1 (avoiding a separate `used`/`sum` scan in the caller), and skips
     /// populating `s2r` and `self.lens` when `build_s2r` is false.
+    #[cfg(test)]
     pub(crate) fn set_lengths_simd(
         &mut self,
         lens: &[u8; 256],
@@ -229,52 +230,24 @@ impl Table {
         if !self.valid() {
             return None;
         }
+        assert!(h.len() <= 256, "pivco: histogram length exceeds 256");
         // Every record codes a range of ranks, so prefix sums of the rank counts give the
         // symbol count of each node. Counts sum to at most MAX_BLOCK_SIZE (65535), so u32
         // halves the stack zeroing and uses native 32-bit ops on wasm32.
         let nr = usize::from(self.nranks);
-        let mut cum = [MaybeUninit::<u32>::uninit(); 260];
-        // SAFETY: cum[..nr + 1] is zeroed before any read/update; nr <= 256 so (nr + 4) <= 260.
-        let c: &mut [u32] = unsafe {
-            let p = cum.as_mut_ptr().cast::<u32>();
-            #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
-            {
-                use core::arch::wasm32::{i32x4_splat, v128_store};
-                let z = i32x4_splat(0);
-                let mut i = 0;
-                while i <= nr {
-                    v128_store(p.add(i).cast(), z);
-                    i += 4;
+        let mut cum = [0u32; 257];
+        let (lens, s2r) = (&self.lens[..h.len()], &self.s2r[..h.len()]);
+        for (s, &f) in h.iter().enumerate() {
+            if f != 0 {
+                if lens[s] == 0 {
+                    return None;
                 }
+                cum[usize::from(s2r[s]) + 1] += f as u32;
             }
-            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
-            core::ptr::write_bytes(p, 0, nr + 1);
-            core::slice::from_raw_parts_mut(p, nr + 1)
-        };
-        let n_h = h.len();
-        debug_assert!(n_h <= 256);
-        // SAFETY: n_h <= 256 == self.lens.len() == self.s2r.len(); whenever lens[s] != 0 in a
-        // valid Table, s2r[s] < nr so s2r[s] + 1 <= nr < c.len().
-        unsafe {
-            let lp = self.lens.as_ptr();
-            let sp = self.s2r.as_ptr();
-            let cp = c.as_mut_ptr();
-            let hp = h.as_ptr();
-            for s in 0..n_h {
-                let f = *hp.add(s);
-                if f != 0 {
-                    if *lp.add(s) == 0 {
-                        return None;
-                    }
-                    let slot = cp.add(usize::from(*sp.add(s)) + 1);
-                    *slot += f as u32;
-                }
-            }
-            let mut acc = 0u32;
-            for r in 1..=nr {
-                acc += *cp.add(r);
-                *cp.add(r) = acc;
-            }
+        }
+        let c = &mut cum[..nr + 1];
+        for r in 1..c.len() {
+            c[r] += c[r - 1];
         }
         Some(self.node_size(c, 0, 0, nr))
     }
@@ -447,14 +420,14 @@ fn build_core(
         #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
         {
             for ln in 0..16 {
-                count[ln] = (u16::from(h[0][ln])
+                count[ln] = u16::from(h[0][ln])
                     + u16::from(h[1][ln])
                     + u16::from(h[2][ln])
                     + u16::from(h[3][ln])
                     + u16::from(h[4][ln])
                     + u16::from(h[5][ln])
                     + u16::from(h[6][ln])
-                    + u16::from(h[7][ln])) as u16;
+                    + u16::from(h[7][ln]);
             }
         }
         let mut base = [0u8; 16]; // first item of each length
@@ -648,9 +621,7 @@ fn build_core(
         let (mut sp, mut nrec, mut rank, mut depth) = (0usize, 0usize, 0usize, 0u8);
         let r2s_p = r2s.as_mut_ptr();
         let sched_p = sched.as_mut_ptr();
-        let s2r_p = s2r_opt
-            .as_deref_mut()
-            .map_or(core::ptr::null_mut(), |s| s.as_mut_ptr());
+        let s2r_p = s2r_opt.map_or(core::ptr::null_mut(), |s| s.as_mut_ptr());
         // SAFETY: a valid complete code of <= 256 symbols has depth <= MAX_CODE_LEN,
         // nrec <= 255, rank <= 256, and every chunk slice lies inside items[..n].
         unsafe {

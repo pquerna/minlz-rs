@@ -109,85 +109,13 @@ impl Encoder {
     pub(crate) fn histogram_set(&mut self, hist: &mut [u64; 256], src: &[u8], syms: usize) {
         #[cfg(not(all(target_arch = "x86_64", not(miri))))]
         if src.len() <= u16::MAX as usize {
-            if syms <= 64 && src.len() >= 128 {
-                histogram_set_u16::<64>(hist, src, syms);
-                return;
-            }
-            if src.len() >= 384 {
-                histogram_set_u16::<256>(hist, src, syms);
-                return;
-            }
-            #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
-            {
-                use core::arch::wasm32::{i8x16_splat, v128_store};
-                let z = i8x16_splat(0);
-                let hp = hist.as_mut_ptr();
-                let mut i = 0usize;
-                // SAFETY: `syms <= 256 == hist.len()`, each `v128_store` zeroes two `u64`s.
-                unsafe {
-                    while i + 2 <= syms {
-                        v128_store(hp.add(i).cast(), z);
-                        i += 2;
-                    }
-                    if i < syms {
-                        *hp.add(i) = 0;
-                    }
-                }
-            }
-            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
-            hist[..syms].fill(0);
-            let (chunks, rest) = src.as_chunks::<4>();
-            for s in chunks {
-                hist[usize::from(s[0])] += 1;
-                hist[usize::from(s[1])] += 1;
-                hist[usize::from(s[2])] += 1;
-                hist[usize::from(s[3])] += 1;
-            }
-            for &b in rest {
-                hist[usize::from(b)] += 1;
-            }
+            histogram_set_small(hist, src, syms);
             return;
         }
         self.setup();
         #[cfg(all(target_arch = "x86_64", not(miri)))]
         if !self.tier.hist_uses_scratch() && src.len() <= u16::MAX as usize {
-            if syms <= 64 && src.len() >= 128 {
-                histogram_set_u16::<64>(hist, src, syms);
-                return;
-            }
-            if src.len() >= 384 {
-                histogram_set_u16::<256>(hist, src, syms);
-                return;
-            }
-            #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
-            {
-                use core::arch::wasm32::{i8x16_splat, v128_store};
-                let z = i8x16_splat(0);
-                let hp = hist.as_mut_ptr();
-                let mut i = 0usize;
-                // SAFETY: `syms <= 256 == hist.len()`, each `v128_store` zeroes two `u64`s.
-                unsafe {
-                    while i + 2 <= syms {
-                        v128_store(hp.add(i).cast(), z);
-                        i += 2;
-                    }
-                    if i < syms {
-                        *hp.add(i) = 0;
-                    }
-                }
-            }
-            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
-            hist[..syms].fill(0);
-            let (chunks, rest) = src.as_chunks::<4>();
-            for s in chunks {
-                hist[usize::from(s[0])] += 1;
-                hist[usize::from(s[1])] += 1;
-                hist[usize::from(s[2])] += 1;
-                hist[usize::from(s[3])] += 1;
-            }
-            for &b in rest {
-                hist[usize::from(b)] += 1;
-            }
+            histogram_set_small(hist, src, syms);
             return;
         }
         hist[..syms].fill(0);
@@ -349,6 +277,48 @@ fn histogram_u16(hist: &mut [u64; 256], src: &[u8]) {
             + u32::from(c[2][i])
             + u32::from(c[3][i]);
         *h = h.wrapping_add(u64::from(sum));
+    }
+}
+
+/// Fast `histogram_set` for `src.len() <= u16::MAX` when no AVX-512 histogram scratch is used.
+#[inline(always)]
+fn histogram_set_small(hist: &mut [u64; 256], src: &[u8], syms: usize) {
+    if syms <= 64 && src.len() >= 128 {
+        histogram_set_u16::<64>(hist, src, syms);
+        return;
+    }
+    if src.len() >= 384 {
+        histogram_set_u16::<256>(hist, src, syms);
+        return;
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        use core::arch::wasm32::{i8x16_splat, v128_store};
+        let z = i8x16_splat(0);
+        let hp = hist.as_mut_ptr();
+        let mut i = 0usize;
+        // SAFETY: `syms <= 256 == hist.len()`, each `v128_store` zeroes two `u64`s.
+        unsafe {
+            while i + 2 <= syms {
+                v128_store(hp.add(i).cast(), z);
+                i += 2;
+            }
+            if i < syms {
+                *hp.add(i) = 0;
+            }
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
+    hist[..syms].fill(0);
+    let (chunks, rest) = src.as_chunks::<4>();
+    for s in chunks {
+        hist[usize::from(s[0])] += 1;
+        hist[usize::from(s[1])] += 1;
+        hist[usize::from(s[2])] += 1;
+        hist[usize::from(s[3])] += 1;
+    }
+    for &b in rest {
+        hist[usize::from(b)] += 1;
     }
 }
 
