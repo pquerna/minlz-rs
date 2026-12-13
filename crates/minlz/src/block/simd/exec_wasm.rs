@@ -56,7 +56,7 @@ pub(crate) fn tok_stats(b: &[u8]) -> (usize, usize, usize, usize, usize, bool) {
                 lit += i8x16_bitmask(i16x8_shl(v, 6)).count_ones() as usize;
                 rep += i8x16_bitmask(i16x8_shl(v, 7)).count_ones() as usize;
                 esc += i8x16_bitmask(v128_and(i16x8_shl(v, 5), v)).count_ones() as usize;
-                bad_v = v128_or(bad_v, u8x16_gt(v, max135));
+                bad_v = v128_or(bad_v, u8x16_sub_sat(v, max135));
                 acc16 = i16x8_add(acc16, u16x8_extadd_pairwise_u8x16(u8x16_shr(v, 2)));
                 i += 16;
             }
@@ -85,7 +85,7 @@ pub(crate) fn ll_stats(b: &[u8]) -> (usize, usize, usize, bool) {
                 let v = ld16(p.add(i));
                 acc16 = i16x8_add(acc16, u16x8_extadd_pairwise_u8x16(v));
                 esc += i8x16_bitmask(i8x16_eq(v, v33)).count_ones() as usize;
-                bad_v = v128_or(bad_v, u8x16_gt(i8x16_sub(v, one), max_m1));
+                bad_v = v128_or(bad_v, u8x16_sub_sat(i8x16_sub(v, one), max_m1));
                 i += 16;
             }
             sum = i32x4_add(sum, i32x4_extadd_pairwise_i16x8(acc16));
@@ -115,7 +115,7 @@ pub(crate) fn off_stats(b: &[u8]) -> (usize, usize, bool) {
                     acc16,
                     u16x8_extadd_pairwise_u8x16(u8x16_sub_sat(u8x16_shr(v, 3), one)),
                 );
-                bad_v = v128_or(bad_v, u8x16_gt(i8x16_sub(v, one), max_m1));
+                bad_v = v128_or(bad_v, u8x16_sub_sat(i8x16_sub(v, one), max_m1));
                 i += 16;
             }
             bits = i32x4_add(bits, i32x4_extadd_pairwise_i16x8(acc16));
@@ -240,11 +240,13 @@ unsafe fn copy_tail32(mut dst: *mut u8, mut src: *const u8, rem: usize) {
     }
 }
 
-/// Copies an overlapping short match (`r < ml <= 32`) using `PERM0`/`PERM1` swizzles for
-/// `1 <= r < 16` and two sequential 16-byte copies for `16 <= r < 32`.
+/// Fixes up an overlapping short match (`r < ml <= 32`) AFTER `copy32(dst, dst - r)` has already
+/// run: for `1 <= r < 16`, bytes `< dst` were untouched so `PERM0`/`PERM1` swizzles produce all
+/// 32 bytes; for `16 <= r < 32`, `[dst..dst+16]` already holds the exact first 16 bytes so only
+/// `[dst+16..dst+32]` needs reloading from `dst - (r - 16)`.
 #[cold]
 #[inline(never)]
-unsafe fn copy_overlap_small(dst: *mut u8, r: usize) {
+unsafe fn copy_overlap_fixup(dst: *mut u8, r: usize) {
     // SAFETY: r <= d keeps dst - r in bounds; SLACK >= 64 covers 32-byte writes at dst.
     unsafe {
         if r == 0 {
@@ -258,8 +260,6 @@ unsafe fn copy_overlap_small(dst: *mut u8, r: usize) {
                 i8x16_swizzle(v, ld16(PERM1.0[r].as_ptr())),
             );
         } else {
-            let a = ld16(dst.sub(r));
-            v128_store(dst.cast(), a);
             let b = ld16(dst.sub(r - 16));
             v128_store(dst.add(16).cast(), b);
         }
@@ -363,10 +363,9 @@ unsafe fn step_op<const DELTA: bool, const FLAT: bool, const LOAD_RAW: bool, con
         } else {
             let r = (*last).min(nd);
             if NO_ESC || ml <= MAX_LEN {
-                if r >= ml {
-                    copy32(m_dp, m_dp.sub(r));
-                } else {
-                    copy_overlap_small(m_dp, r);
+                copy32(m_dp, m_dp.sub(r));
+                if r < ml {
+                    copy_overlap_fixup(m_dp, r);
                 }
             } else {
                 let e = **escp as usize;
@@ -418,11 +417,11 @@ unsafe fn exec_loop<const DELTA: bool, const FLAT: bool>(
             // bleeds across byte boundaries into the masked bit.
             let has_esc = (((lw & (lw >> 5)) & ONES) | ((tw & (tw >> 5)) & (ONES << 2))) != 0;
             if !has_esc {
-                if !DELTA && FLAT {
-                    // Unroll all 8 branchless flat ops straight-line so TurboFan drops the inner
-                    // loop counter, inner `WasmStackGuard` safepoint, and repeated `rbp` spills of
-                    // `tw`/`lw`/`sw`/`pos` on every 2-op iteration.
-                    macro_rules! flat_pair {
+                if !DELTA {
+                    // Unroll all 8 plain-literal ops straight-line for both `exec_flat_wasm` and
+                    // `exec_wasm` so TurboFan drops the inner loop counter, inner `WasmStackGuard`
+                    // safepoint, and repeated `tw`/`lw`/`sw` shifts.
+                    macro_rules! pair {
                         ($s0:expr, $s1:expr) => {
                             step_op::<DELTA, FLAT, true, true>(
                                 dst,
@@ -454,10 +453,10 @@ unsafe fn exec_loop<const DELTA: bool, const FLAT: bool>(
                             );
                         };
                     }
-                    flat_pair!(0, 8);
-                    flat_pair!(16, 24);
-                    flat_pair!(32, 40);
-                    flat_pair!(48, 56);
+                    pair!(0, 8);
+                    pair!(16, 24);
+                    pair!(32, 40);
+                    pair!(48, 56);
                 } else {
                     for _ in 0..4 {
                         step_op::<DELTA, FLAT, true, true>(

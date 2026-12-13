@@ -279,6 +279,55 @@ impl Table {
         Some(self.node_size(c, 0, 0, nr))
     }
 
+    /// Branch-free variant of [`Table::block_size`] when the caller already verified via `cost`
+    /// that `self.valid()` holds and every symbol with `h[s] != 0` has a code in `self`.
+    /// Unused symbols (`s2r[s] == 0xFF`) have `h[s] == 0`, so accumulating into `cum[256]` is a
+    /// safe no-op without per-symbol `if f != 0` branch mispredictions or `lens` loads.
+    pub(crate) fn block_size_checked(&self, h: &[u64]) -> usize {
+        debug_assert!(self.valid() && h.len() <= 256);
+        let nr = usize::from(self.nranks);
+        let mut cum = [MaybeUninit::<u32>::uninit(); 260];
+        // SAFETY: `cum[..nr + 1]` and `cum[256]` are zeroed before any read/update; `nr <= 256`.
+        let c: &mut [u32] = unsafe {
+            let p = cum.as_mut_ptr().cast::<u32>();
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+            {
+                use core::arch::wasm32::{i32x4_splat, v128_store};
+                let z = i32x4_splat(0);
+                let mut i = 0;
+                while i <= nr {
+                    v128_store(p.add(i).cast(), z);
+                    i += 4;
+                }
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
+            core::ptr::write_bytes(p, 0, nr + 1);
+            *p.add(256) = 0;
+            let sp = self.s2r.as_ptr();
+            let hp = h.as_ptr();
+            let n_h = h.len();
+            let mut s = 0usize;
+            while s + 4 <= n_h {
+                *p.add(usize::from(*sp.add(s)) + 1) += *hp.add(s) as u32;
+                *p.add(usize::from(*sp.add(s + 1)) + 1) += *hp.add(s + 1) as u32;
+                *p.add(usize::from(*sp.add(s + 2)) + 1) += *hp.add(s + 2) as u32;
+                *p.add(usize::from(*sp.add(s + 3)) + 1) += *hp.add(s + 3) as u32;
+                s += 4;
+            }
+            while s < n_h {
+                *p.add(usize::from(*sp.add(s)) + 1) += *hp.add(s) as u32;
+                s += 1;
+            }
+            let mut acc = 0u32;
+            for r in 1..=nr {
+                acc += *p.add(r);
+                *p.add(r) = acc;
+            }
+            core::slice::from_raw_parts_mut(p, nr + 1)
+        };
+        self.node_size(c, 0, 0, nr)
+    }
+
     /// Returns the size of the regions the encoder walk writes for record rec, which codes
     /// the ranks lo..hi-1. Loops iteratively down `KIND_LEAF_LEFT` spines and right tails.
     fn node_size(&self, cum: &[u32], mut rec: usize, mut lo: usize, hi: usize) -> usize {

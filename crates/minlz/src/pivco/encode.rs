@@ -106,7 +106,6 @@ impl Encoder {
 
     /// Sets `hist[..syms]` to the byte counts of `src` (whose values must be `< syms`).
     /// Avoids pre-zeroing `hist[..syms]` and skips merging `syms..256` on the common `u16` path.
-    #[inline(never)]
     pub(crate) fn histogram_set(&mut self, hist: &mut [u64; 256], src: &[u8], syms: usize) {
         #[cfg(not(all(target_arch = "x86_64", not(miri))))]
         if src.len() <= u16::MAX as usize {
@@ -118,6 +117,24 @@ impl Encoder {
                 histogram_set_u16::<256>(hist, src, syms);
                 return;
             }
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+            {
+                use core::arch::wasm32::{i8x16_splat, v128_store};
+                let z = i8x16_splat(0);
+                let hp = hist.as_mut_ptr();
+                let mut i = 0usize;
+                // SAFETY: `syms <= 256 == hist.len()`, each `v128_store` zeroes two `u64`s.
+                unsafe {
+                    while i + 2 <= syms {
+                        v128_store(hp.add(i).cast(), z);
+                        i += 2;
+                    }
+                    if i < syms {
+                        *hp.add(i) = 0;
+                    }
+                }
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
             hist[..syms].fill(0);
             let (chunks, rest) = src.as_chunks::<4>();
             for s in chunks {
@@ -142,6 +159,24 @@ impl Encoder {
                 histogram_set_u16::<256>(hist, src, syms);
                 return;
             }
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+            {
+                use core::arch::wasm32::{i8x16_splat, v128_store};
+                let z = i8x16_splat(0);
+                let hp = hist.as_mut_ptr();
+                let mut i = 0usize;
+                // SAFETY: `syms <= 256 == hist.len()`, each `v128_store` zeroes two `u64`s.
+                unsafe {
+                    while i + 2 <= syms {
+                        v128_store(hp.add(i).cast(), z);
+                        i += 2;
+                    }
+                    if i < syms {
+                        *hp.add(i) = 0;
+                    }
+                }
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
             hist[..syms].fill(0);
             let (chunks, rest) = src.as_chunks::<4>();
             for s in chunks {
@@ -197,7 +232,6 @@ impl Encoder {
     /// Like [`Encoder::encode`], when the caller has already verified via [`Table::block_size`]
     /// that `t` is valid, `1 <= src.len() <= MAX_BLOCK_SIZE`, and every byte of `src` is `< syms`
     /// and has a code in `t`. Skips the per-byte `max` check during gather on wasm/generic.
-    #[inline(never)]
     pub(crate) fn encode_checked(&mut self, dst: &mut [u8], src: &[u8], t: &Table, syms: usize) {
         let n = src.len();
         debug_assert!(n > 0 && n <= MAX_BLOCK_SIZE && t.valid());
@@ -327,7 +361,32 @@ fn histogram_set_u16<const M: usize>(hist: &mut [u64; 256], src: &[u8], syms: us
         }
         return;
     }
-    let mut c = [[0u16; M]; 4];
+    let mut c_u: [core::mem::MaybeUninit<[u16; M]>; 4] =
+        [const { core::mem::MaybeUninit::uninit() }; 4];
+    // SAFETY: zeroing all `4 * M * 2` bytes initializes `c` with a flat SIMD loop instead of
+    // calling C++ `wasm_memory_fill` on wasm32+simd128.
+    let c: &mut [[u16; M]; 4] = unsafe {
+        let p = c_u.as_mut_ptr().cast::<u8>();
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+        {
+            use core::arch::wasm32::{i8x16_splat, v128_store};
+            let z = i8x16_splat(0);
+            let total = 4 * M * 2;
+            let mut off = 0usize;
+            while off < total {
+                v128_store(p.add(off).cast(), z);
+                v128_store(p.add(off + 16).cast(), z);
+                v128_store(p.add(off + 32).cast(), z);
+                v128_store(p.add(off + 48).cast(), z);
+                off += 64;
+            }
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
+        {
+            core::ptr::write_bytes(p, 0, 4 * M * 2);
+        }
+        &mut *c_u.as_mut_ptr().cast::<[[u16; M]; 4]>()
+    };
     let mask = M - 1;
     let (chunks, rest) = src.as_chunks::<16>();
     for s in chunks {

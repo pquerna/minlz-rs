@@ -315,7 +315,11 @@ impl Decoder {
             let (_, v) = self.t.stream(&mut r, ESC, n_esc, n_esc, &mut self.esc)?;
             let esc = v.unwrap_or(&self.esc[..]);
             // Escapes may be any value, so only their sum is used.
-            let (sum_esc, _, _) = ll_stats(tier, &esc[..n_esc]);
+            let sum_esc = if n_esc == 0 {
+                0
+            } else {
+                ll_stats(tier, &esc[..n_esc]).0
+            };
             out += sum_ll + sum_esc;
             let (e, m) = get_uvarint(r.recs)?;
             let nb = bits.div_ceil(8);
@@ -401,6 +405,22 @@ impl Lits {
             self.n += nv;
         }
         // The loops read up to SLACK bytes past the literals of a chunk.
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+        {
+            use core::arch::wasm32::{i8x16_splat, v128_store};
+            debug_assert_eq!(PAD, 64);
+            assert!(self.n + PAD <= self.buf.len());
+            let z = i8x16_splat(0);
+            // SAFETY: checked `self.n + 64 <= self.buf.len()`.
+            unsafe {
+                let p = self.buf.as_mut_ptr().add(self.n);
+                v128_store(p.cast(), z);
+                v128_store(p.add(16).cast(), z);
+                v128_store(p.add(32).cast(), z);
+                v128_store(p.add(48).cast(), z);
+            }
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
         self.buf[self.n..self.n + PAD].fill(0);
         Some(())
     }

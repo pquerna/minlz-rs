@@ -376,24 +376,44 @@ pub(super) unsafe fn match_at(src: &[u8], a: usize, b: usize) -> usize {
     {
         use core::arch::wasm32::{i8x16_bitmask, i8x16_eq, v128_load};
         let p = src.as_ptr();
-        while a + n + 16 <= src.len() {
-            // SAFETY: b < a, so both 16-byte loads end inside src.
-            let (x, y) = unsafe {
-                (
-                    v128_load(p.add(a + n).cast()),
-                    v128_load(p.add(b + n).cast()),
-                )
-            };
-            // An equal lane sets its bit mask bit; the first lane that does not is the
-            // mismatch. (i8x16_bitmask reads lane bit 7 only, so the compare must be an
-            // equality, not a xor.)
-            let m = i8x16_bitmask(i8x16_eq(x, y)) as u32;
-            if m != 0xFFFF {
-                return n + m.trailing_ones() as usize;
+        let len = src.len();
+        // SAFETY: `b < a <= len`. Pointer stepping avoids re-adding `a`/`b` every 16B step,
+        // and the single `if` tail kills the dead 4x-unrolled `u64` loop.
+        unsafe {
+            let a0 = p.add(a);
+            let mut ap = a0;
+            let mut bp = p.add(b);
+            let end = p.add(len);
+            if len >= 16 {
+                let end16 = end.sub(16);
+                while ap <= end16 {
+                    let x = v128_load(ap.cast());
+                    let y = v128_load(bp.cast());
+                    let m = i8x16_bitmask(i8x16_eq(x, y)) as u32;
+                    if m != 0xFFFF {
+                        return ap.offset_from(a0) as usize + m.trailing_ones() as usize;
+                    }
+                    ap = ap.add(16);
+                    bp = bp.add(16);
+                }
             }
-            n += 16;
+            if end.offset_from(ap) as usize >= 8 {
+                let diff = ap.cast::<u64>().read_unaligned().to_le()
+                    ^ bp.cast::<u64>().read_unaligned().to_le();
+                if diff != 0 {
+                    return ap.offset_from(a0) as usize + (diff.trailing_zeros() as usize >> 3);
+                }
+                ap = ap.add(8);
+                bp = bp.add(8);
+            }
+            while ap < end && *ap == *bp {
+                ap = ap.add(1);
+                bp = bp.add(1);
+            }
+            return ap.offset_from(a0) as usize;
         }
     }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
     while a + n + 8 <= src.len() {
         // SAFETY: b < a.
         let diff = unsafe { load64(src, a + n) ^ load64(src, b + n) };
@@ -422,32 +442,36 @@ pub(super) unsafe fn match_fwd8(src: &[u8], mut s: usize, mut candidate: usize) 
     {
         use core::arch::wasm32::{i8x16_bitmask, i8x16_eq, v128_load};
         let p = src.as_ptr();
-        while s + 16 <= src.len() {
-            // SAFETY: candidate < s and s + 16 <= src.len().
-            let (x, y) = unsafe {
-                (
-                    v128_load(p.add(s).cast()),
-                    v128_load(p.add(candidate).cast()),
-                )
-            };
-            let m = i8x16_bitmask(i8x16_eq(x, y)) as u32;
-            if m != 0xFFFF {
-                return s + m.trailing_ones() as usize;
+        let len = src.len();
+        // SAFETY: `candidate < s <= len`. Pointer-based stepping keeps `sp`/`cp` in registers
+        // instead of re-subtracting `match_back`'s `n` on every 16-byte step.
+        unsafe {
+            let mut sp = p.add(s);
+            let mut cp = p.add(candidate);
+            let end = p.add(len);
+            if len >= 16 {
+                let end16 = end.sub(16);
+                while sp <= end16 {
+                    let x = v128_load(sp.cast());
+                    let y = v128_load(cp.cast());
+                    let m = i8x16_bitmask(i8x16_eq(x, y)) as u32;
+                    if m != 0xFFFF {
+                        return sp.offset_from(p) as usize + m.trailing_ones() as usize;
+                    }
+                    sp = sp.add(16);
+                    cp = cp.add(16);
+                }
             }
-            s += 16;
-            candidate += 16;
-        }
-        // After the 16-byte loop, `src.len() - s < 16`, so an 8-byte step can run at most once
-        // (`if` instead of `while` stops LLVM from 4x-unrolling a dead u64 tail loop at every site).
-        if s + 8 <= src.len() {
-            // SAFETY: candidate < s and s + 8 <= src.len().
-            let diff = unsafe { load64(src, s) ^ load64(src, candidate) };
-            if diff != 0 {
-                return s + (diff.trailing_zeros() as usize >> 3);
+            if end.offset_from(sp) as usize >= 8 {
+                let diff = sp.cast::<u64>().read_unaligned().to_le()
+                    ^ cp.cast::<u64>().read_unaligned().to_le();
+                if diff != 0 {
+                    return sp.offset_from(p) as usize + (diff.trailing_zeros() as usize >> 3);
+                }
+                sp = sp.add(8);
             }
-            s += 8;
+            return sp.offset_from(p) as usize;
         }
-        return s;
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
     while s + 8 <= src.len() {
@@ -477,6 +501,38 @@ pub(super) unsafe fn match_back(src: &[u8], a: usize, b: usize, max: usize) -> u
         n += 1;
     }
     n
+}
+
+/// Copies `len > MAX_LEN` non-overlapping literal bytes via 16-byte SIMD128 steps without calling
+/// C++ `wasm_memory_copy` or emitting slice panic stubs inside `parse_block`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+#[cold]
+#[inline(never)]
+unsafe fn copy_long_lits(mut dp: *mut u8, mut sp: *const u8, len: usize) {
+    use core::arch::wasm32::{v128_load, v128_store};
+    debug_assert!(len > MAX_LEN);
+    // SAFETY: caller guarantees `len > 32` valid non-overlapping bytes at `sp` and `dp`.
+    unsafe {
+        let mut i = 0usize;
+        while i + 32 <= len {
+            v128_store(dp.cast(), v128_load(sp.cast()));
+            v128_store(dp.add(16).cast(), v128_load(sp.add(16).cast()));
+            dp = dp.add(32);
+            sp = sp.add(32);
+            i += 32;
+        }
+        if i + 16 <= len {
+            v128_store(dp.cast(), v128_load(sp.cast()));
+            dp = dp.add(16);
+            sp = sp.add(16);
+            i += 16;
+        }
+        if i < len {
+            let rem = len - i;
+            let back = 16 - rem;
+            v128_store(dp.sub(back).cast(), v128_load(sp.sub(back).cast()));
+        }
+    }
 }
 
 /// split_budget returns the split cost a chunk of n operations allows with budget.
@@ -700,26 +756,30 @@ impl<'a> Encoder<'a> {
     #[inline(always)]
     pub(super) fn put_lits(&mut self, src: &[u8], from: usize, ll: usize) {
         let n = self.n_lits;
-        if ll > MAX_LEN {
-            self.s.buf[n..n + ll].copy_from_slice(&src[from..from + ll]);
-        } else {
-            #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
-            {
-                use core::arch::wasm32::{v128_load, v128_store};
-                debug_assert!(from + MAX_LEN <= src.len() && n + MAX_LEN <= self.s.buf.len());
-                // SAFETY: caller checked `fast()` (`src.len() - from >= MAX_LEN`), and
-                // `n <= from` with `s.buf.len() >= src.len()`, so both 32-byte spans are valid.
-                unsafe {
-                    let sp = src.as_ptr().add(from);
-                    let dp = self.s.buf.as_mut_ptr().add(n);
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+        {
+            use core::arch::wasm32::{v128_load, v128_store};
+            debug_assert!(from + ll.max(MAX_LEN) <= src.len() && n + ll.max(MAX_LEN) <= self.s.buf.len());
+            // SAFETY: caller checked `fast()` (`src.len() - from >= MAX_LEN`, `ll <= MAX_LONG`),
+            // and `n <= from` with `s.buf.len() >= src.len()`.
+            unsafe {
+                let sp = src.as_ptr().add(from);
+                let dp = self.s.buf.as_mut_ptr().add(n);
+                if ll <= MAX_LEN {
                     let a = v128_load(sp.cast());
                     let b = v128_load(sp.add(16).cast());
                     v128_store(dp.cast(), a);
                     v128_store(dp.add(16).cast(), b);
+                } else {
+                    copy_long_lits(dp, sp, ll);
                 }
             }
-            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
-            {
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
+        {
+            if ll > MAX_LEN {
+                self.s.buf[n..n + ll].copy_from_slice(&src[from..from + ll]);
+            } else {
                 // An array copy inlines, where LLVM merges two copy_from_slice into one memcpy call.
                 let d: &mut [u8; MAX_LEN] = (&mut self.s.buf[n..n + MAX_LEN]).try_into().unwrap();
                 *d = src[from..from + MAX_LEN].try_into().unwrap();
@@ -961,6 +1021,8 @@ impl<'a> Encoder<'a> {
     }
 
     /// Codes the streams of the current chunk to out and its record to chunk_recs.
+    #[cold]
+    #[inline(never)]
     pub(super) fn end_chunk(&mut self) {
         while self.nacc > 0 {
             self.s.raw[self.n_raw] = self.acc as u8;
@@ -1412,10 +1474,10 @@ impl Coder {
             let pt = &self.cache[slot_idx].t;
             // Only tokens and literal blocks store their number of values (SPEC_SIMD.md 2.2).
             let hdr = if k == TOK || k == LITS { 2 } else { 0 };
-            if let Some(size) = pt.block_size(&self.hist[..syms]).map(|b| hdr + b)
-                && size <= room
-                && size + n < limit
-            {
+            // `take_lens` above already verified `pt.valid()` and that every symbol with
+            // `self.hist[s] != 0` has a code in `pt`.
+            let size = hdr + pt.block_size_checked(&self.hist[..syms]);
+            if size <= room && size + n < limit {
                 let o = &mut out.b[out.n..out.n + size];
                 if hdr > 0 {
                     o[..2].copy_from_slice(&(v.len() as u16).to_le_bytes());
@@ -1476,32 +1538,45 @@ fn take_lens(
 fn cost_lens(lens: &[u8; 256], h: &[u64; 256], syms: usize) -> (usize, bool) {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
     {
+        use core::arch::wasm32::{
+            i32x4_add, i32x4_eq, i32x4_extract_lane, i32x4_mul, i32x4_shuffle, i32x4_splat,
+            u16x8_extend_low_u8x16, u32x4_extend_low_u16x8, v128_and, v128_any_true, v128_load,
+            v128_load32_zero, v128_or,
+        };
         debug_assert!(syms <= 256);
         // Every histogram count in MinLZ SIMD blocks fits in u32 (block <= 8 MB), and
         // total bits (<= 8 MB * 12) fits comfortably in u32.
-        let (mut n, mut bad) = (0u32, 0u32);
         let (hp, lp) = (h.as_ptr(), lens.as_ptr());
+        let zero = i32x4_splat(0);
+        let (mut acc, mut bad_v) = (zero, zero);
         let mut i = 0usize;
         // SAFETY: syms <= 256 == h.len() == lens.len().
         unsafe {
-            while i + 2 <= syms {
-                let f0 = *hp.add(i) as u32;
-                let l0 = u32::from(*lp.add(i));
-                let f1 = *hp.add(i + 1) as u32;
-                let l1 = u32::from(*lp.add(i + 1));
-                n = n.wrapping_add(f0 * l0 + f1 * l1);
-                bad |= (f0 & ((l0 == 0) as u32).wrapping_neg())
-                    | (f1 & ((l1 == 0) as u32).wrapping_neg());
-                i += 2;
+            while i + 4 <= syms {
+                let h01 = v128_load(hp.add(i).cast());
+                let h23 = v128_load(hp.add(i + 2).cast());
+                let fv = i32x4_shuffle::<0, 2, 4, 6>(h01, h23);
+                let lv = u32x4_extend_low_u16x8(u16x8_extend_low_u8x16(v128_load32_zero(
+                    lp.add(i).cast(),
+                )));
+                acc = i32x4_add(acc, i32x4_mul(fv, lv));
+                bad_v = v128_or(bad_v, v128_and(fv, i32x4_eq(lv, zero)));
+                i += 4;
             }
-            if i < syms {
+            let mut n = (i32x4_extract_lane::<0>(acc) as u32)
+                .wrapping_add(i32x4_extract_lane::<1>(acc) as u32)
+                .wrapping_add(i32x4_extract_lane::<2>(acc) as u32)
+                .wrapping_add(i32x4_extract_lane::<3>(acc) as u32);
+            let mut bad = v128_any_true(bad_v);
+            while i < syms {
                 let f = *hp.add(i) as u32;
                 let l = u32::from(*lp.add(i));
                 n = n.wrapping_add(f * l);
-                bad |= f & ((l == 0) as u32).wrapping_neg();
+                bad |= f != 0 && l == 0;
+                i += 1;
             }
+            return (n as usize, !bad);
         }
-        return (n as usize, bad == 0);
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
     {
