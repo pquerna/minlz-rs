@@ -189,17 +189,27 @@ function main() {
 
   // Paired A/B: the same pass with the SIMD128 tier on and off, back to back, so a change in the
   // machine's speed between runs cannot make a tier look better or worse. On a build without the
-  // tier both sides run the same kernels, which makes the ratio 1.
+  // tier both sides run the same kernels, which makes the ratio 1. Each rep also brackets the ON
+  // pass with two halves of a fixed calibration loop so `decode_cal`/`encode_cal` track the exact
+  // CPU frequency during each rep rather than a single sample taken seconds earlier.
   const WASM_BITS = 1 | 2;
+  const PAIR_CALIB_HALF = 500_000;
   function pair(fn, reps) {
     const on = [];
     const off = [];
+    const cal = [];
     for (let r = 0; r < reps; r++) {
       e.mlz_force(0);
       let ts = performance.now();
+      e.mlz_calib(PAIR_CALIB_HALF);
+      const ca = performance.now() - ts;
+      ts = performance.now();
       fn();
       on.push(performance.now() - ts);
       checkError(0, 'paired on');
+      ts = performance.now();
+      e.mlz_calib(PAIR_CALIB_HALF);
+      cal.push(ca + (performance.now() - ts));
       e.mlz_force(WASM_BITS);
       ts = performance.now();
       fn();
@@ -207,7 +217,15 @@ function main() {
       checkError(0, 'paired off');
       e.mlz_force(0);
     }
-    return {on: median(on), off: median(off), ratio: median(on.map((v, i) => off[i] / v))};
+    const calOps = cal.map((c) => (2 * PAIR_CALIB_HALF) / c);
+    return {
+      on: median(on),
+      off: median(off),
+      ratio: median(on.map((v, i) => off[i] / v)),
+      // Normalized ms at 1 op/ms; divide by calibRef to get normalized ms at reference speed.
+      onPerCalOp: median(on.map((v, i) => v * calOps[i])),
+      calOps: median(calOps),
+    };
   }
   const ratioGeomean = (rs) => Math.exp(rs.reduce((a, r) => a + Math.log(r), 0) / rs.length);
 
@@ -219,43 +237,6 @@ function main() {
       ts.push(performance.now() - s);
     }
     return median(ts);
-  }
-
-  function encodeAt(level, reps) {
-    const times = [];
-    let index = null;
-    for (let r = 0; r < reps; r++) {
-      const s = performance.now();
-      e.mlz_encode(level, 1);
-      times.push(performance.now() - s);
-      index = indexOf();
-    }
-    for (const f of files) {
-      let enc = 0;
-      for (let i = 0; i < f.blocks.length; i++) enc += index[2 * (f.first + i) + 1];
-      f.enc = enc;
-    }
-    return times;
-  }
-
-  function decodeWarm(reps) {
-    const times = [];
-    for (let r = 0; r < reps; r++) {
-      const s = performance.now();
-      e.mlz_decode(1);
-      times.push(performance.now() - s);
-    }
-    return times;
-  }
-
-  function decodeCold(mode, passes) {
-    const times = [];
-    for (let p = 0; p < passes; p++) {
-      const s = performance.now();
-      e.mlz_decode_cold(mode);
-      times.push(performance.now() - s);
-    }
-    return times;
   }
 
   if (goldenMode) {
@@ -337,11 +318,12 @@ function main() {
   const encBytes = files.reduce((a, f) => a + f.enc, 0);
   const calibOps = CALIB_ITERS / calibMs;
   const calibRef = fs.existsSync(calibRefPath) ? JSON.parse(fs.readFileSync(calibRefPath, 'utf8')).ops_per_ms : calibOps;
-  const norm = calibRef / calibOps;
 
   const geo = (pick) => Math.exp(files.reduce((a, f) => a + Math.log(pick(f)), 0) / files.length);
   const decAbs = geo((f) => mbps(f.bytes, f.decPair.on));
   const encAbs = geo((f) => mbps(f.bytes, f.encPair.on));
+  const decCal = geo((f) => mbps(f.bytes, f.decPair.onPerCalOp / calibRef));
+  const encCal = geo((f) => mbps(f.bytes, f.encPair.onPerCalOp / calibRef));
   const decGen = geo((f) => mbps(f.bytes, f.decPair.off));
   const encGen = geo((f) => mbps(f.bytes, f.encPair.off));
   const decX = ratioGeomean(files.map((f) => f.decPair.ratio));
@@ -354,8 +336,8 @@ function main() {
   // absolute throughput (so a win in shared code still counts).
   put('decode_x', decX);
   put('encode_x', encX);
-  put('decode_cal', decAbs * norm, 1);
-  put('encode_cal', encAbs * norm, 1);
+  put('decode_cal', decCal, 1);
+  put('encode_cal', encCal, 1);
   // Monitors.
   put('decode_mb_s', decAbs, 1);
   put('encode_mb_s', encAbs, 1);
