@@ -529,7 +529,33 @@ impl Table {
                     nrec += 1;
                     let clen = 1usize << c.bit;
                     let src = items.as_ptr().add(usize::from(c.idx));
-                    core::ptr::copy_nonoverlapping(src, r2s_p.add(rank), clen);
+                    let dst = r2s_p.add(rank);
+                    // Power-of-two chunk copy (clen in {2,4,8,16,32,64,128}): avoids V8 TurboFan
+                    // emitting a C++ `wasm_memory_copy` runtime call on every chunk.
+                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+                    {
+                        use core::arch::wasm32::{v128_load, v128_store};
+                        match clen {
+                            2 => dst
+                                .cast::<u16>()
+                                .write_unaligned(src.cast::<u16>().read_unaligned()),
+                            4 => dst
+                                .cast::<u32>()
+                                .write_unaligned(src.cast::<u32>().read_unaligned()),
+                            8 => dst
+                                .cast::<u64>()
+                                .write_unaligned(src.cast::<u64>().read_unaligned()),
+                            _ => {
+                                let mut j = 0;
+                                while j < clen {
+                                    v128_store(dst.add(j).cast(), v128_load(src.add(j).cast()));
+                                    j += 16;
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
+                    core::ptr::copy_nonoverlapping(src, dst, clen);
                     if build_s2r {
                         for i in 0..clen {
                             *s2r_p.add(usize::from(*src.add(i))) = (rank + i) as u8;
@@ -560,6 +586,33 @@ impl Table {
                 }
             }
         }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+        {
+            use core::arch::wasm32::{i8x16_splat, v128_store};
+            let z = i8x16_splat(0);
+            // SAFETY: `rank <= 256` and `R2S_LEN == 320 == 256 + 64`, so `rank + 64 <= R2S_LEN`.
+            unsafe {
+                if !build_s2r {
+                    let p = r2s_p.add(rank);
+                    v128_store(p.cast(), z);
+                    v128_store(p.add(16).cast(), z);
+                    v128_store(p.add(32).cast(), z);
+                    v128_store(p.add(48).cast(), z);
+                } else {
+                    let mut p = r2s_p.add(rank);
+                    let end = r2s_p.add(R2S_LEN);
+                    while p.add(16) <= end {
+                        v128_store(p.cast(), z);
+                        p = p.add(16);
+                    }
+                    while p < end {
+                        *p = 0;
+                        p = p.add(1);
+                    }
+                }
+            }
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
         if build_s2r {
             self.r2s[rank..].fill(0);
         } else {

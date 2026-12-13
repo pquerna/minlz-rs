@@ -109,15 +109,16 @@ unsafe fn merge16(m: u16, l: *const u8, r: *const u8) -> v128 {
 }
 
 /// `out[j] = bit j ? r[j - nr] : c`, 16 lanes.
-/// `i8x16_swizzle` already zeroes L lanes (whose index has bit 7 set), so `OR(y, AND(c, mask))`
-/// replaces `v128_bitselect` (saving `vpandn` on x86-64).
+/// `i8x16_swizzle` already zeroes L lanes (whose index is 240..=255), and `u8x16_le(x, 15)`
+/// (`vpminub` + `vpcmpeqb`) avoids LLVM turning `i8x16_lt(x, 0)` into 5-instruction x86-64
+/// `i8x16.shr_s(x, 7)` emulation.
 #[inline(always)]
-unsafe fn merge_cv16(m: u16, r: *const u8, c: v128, zero: v128) -> v128 {
+unsafe fn merge_cv16(m: u16, r: *const u8, c: v128, v15: v128) -> v128 {
     let x = merge_idx(m);
     // SAFETY: the caller guarantees 16 readable bytes at r.
     unsafe {
         let y = i8x16_swizzle(ld16(r), x);
-        v128_or(y, v128_and(c, i8x16_lt(x, zero)))
+        v128_or(y, v128_andnot(c, u8x16_le(x, v15)))
     }
 }
 
@@ -434,7 +435,7 @@ impl Kernels for Merge {
     }
 
     unsafe fn merge_cv(out: *mut u8, k: usize, bm: &[u8], r: *const u8, c: u8) -> usize {
-        let (cv, zero) = (i8x16_splat(c as i8), i8x16_splat(0));
+        let (cv, v15) = (i8x16_splat(c as i8), u8x16_splat(15));
         let (mut op, mut rp, mut bp) = (out, r, bm.as_ptr());
         // SAFETY: as for merge_vv, without the left child.
         unsafe {
@@ -445,8 +446,8 @@ impl Kernels for Merge {
                 let (m0, m1) = (w as u16, (w >> 16) as u16);
                 let (pc0, pc1) = (m0.count_ones() as usize, m1.count_ones() as usize);
                 let r1 = rp.add(pc0);
-                let v0 = merge_cv16(m0, rp, cv, zero);
-                let v1 = merge_cv16(m1, r1, cv, zero);
+                let v0 = merge_cv16(m0, rp, cv, v15);
+                let v1 = merge_cv16(m1, r1, cv, v15);
                 st16(op, v0);
                 st16(op.add(16), v1);
                 op = op.add(32);
@@ -456,7 +457,7 @@ impl Kernels for Merge {
             if rem >= 16 {
                 let m = bp.cast::<u16>().read_unaligned().to_le();
                 bp = bp.add(2);
-                st16(op, merge_cv16(m, rp, cv, zero));
+                st16(op, merge_cv16(m, rp, cv, v15));
                 op = op.add(16);
                 rp = rp.add(m.count_ones() as usize);
                 rem -= 16;
@@ -466,7 +467,7 @@ impl Kernels for Merge {
                     core::slice::from_raw_parts(bp, rem.div_ceil(8)),
                     rem,
                 );
-                let v = merge_cv16(m, rp, cv, zero);
+                let v = merge_cv16(m, rp, cv, v15);
                 rp = rp.add(m.count_ones() as usize);
                 store_exact(op, rem, v);
             }
@@ -715,18 +716,23 @@ pub(super) unsafe fn exec_planned(p: &mut Program<'_>) -> Result<(), usize> {
 // ---------------------------------------------------------------------------------------
 // Partitions (the encoder's node split).
 
-/// `CTAB[m]` are the lanes of the 8 ranks selected by mask `m`, in order, then 0x80 (which
-/// `i8x16_swizzle` turns into a zero), so one swizzle compacts one side of a step.
-/// Stored as 8 bytes per entry (2 KB total) and loaded via `v128_load64_zero`.
-const fn ctabs() -> [[u8; 8]; 256] {
-    let mut t = [[0x80u8; 8]; 256];
+/// `CTAB_BOTH[m]` packs both compaction tables for 8-bit mask `m` into one 16-byte vector:
+/// lanes `0..8` hold the indices of set bits (R-lanes), and lanes `8..16` hold the indices of
+/// clear bits (L-lanes), each padded with 0x80 (`i8x16_swizzle` zeroes lanes >= 16). One
+/// swizzle on `CTAB_BOTH[m]` therefore compacts BOTH sides of `part_full` at once (low u64 = R,
+/// high u64 = L), while `part_right` loads only the low 8 bytes.
+const fn ctabs_both() -> [[u8; 16]; 256] {
+    let mut t = [[0x80u8; 16]; 256];
     let mut m = 0;
     while m < 256 {
-        let (mut q, mut k) = (0, 0);
+        let (mut qr, mut ql, mut k) = (0, 8, 0);
         while k < 8 {
             if m >> k & 1 != 0 {
-                t[m][q] = k as u8;
-                q += 1;
+                t[m][qr] = k as u8;
+                qr += 1;
+            } else {
+                t[m][ql] = k as u8;
+                ql += 1;
             }
             k += 1;
         }
@@ -735,16 +741,20 @@ const fn ctabs() -> [[u8; 8]; 256] {
     t
 }
 
-#[repr(C, align(16))]
-pub(super) struct Row8<const N: usize>(pub(super) [[u8; 8]; N]);
+pub(super) static CTAB_BOTH: Row<256> = Row(ctabs_both());
 
-pub(super) static CTAB: Row8<256> = Row8(ctabs());
-
-/// The compaction index vector of mask `m` (lanes 0..8 valid; lanes 8..16 unused).
+/// The R-only compaction index vector of mask `m` (lanes 0..8 valid; lanes 8..16 zero).
 #[inline(always)]
 fn ctab(m: u8) -> v128 {
-    // SAFETY: the table holds 256 8-byte rows.
-    unsafe { v128_load64_zero(CTAB.0[usize::from(m)].as_ptr().cast()) }
+    // SAFETY: CTAB_BOTH holds 256 16-byte rows; lanes 0..8 are R-indices.
+    unsafe { v128_load64_zero(CTAB_BOTH.0[usize::from(m)].as_ptr().cast()) }
+}
+
+/// The paired R (lanes 0..8) and L (lanes 8..16) compaction index vector of mask `m`.
+#[inline(always)]
+fn ctab_both(m: u8) -> v128 {
+    // SAFETY: CTAB_BOTH holds 256 16-byte rows.
+    unsafe { ld16(CTAB_BOTH.0[usize::from(m)].as_ptr()) }
 }
 
 /// Writes the bitmap of `rank > thr` and returns how many ranks are above it.
@@ -837,17 +847,17 @@ pub(super) fn part_full(ranks: &mut [u8], right: &mut [u8], bm: &mut [u8], thr: 
             bmp = bmp.add(2);
             let (b0, b1) = (bits as u8, (bits >> 8) as u8);
             let (pc0, pc1) = (b0.count_ones() as usize, b1.count_ones() as usize);
-            let r0v = i8x16_swizzle(v, ctab(b0));
-            v128_store64_lane::<0>(r0v, wp.cast());
+            // One swizzle compacts both R (low u64) and L (high u64) for each 8-byte half,
+            // halving table loads and `i8x16_swizzle` instructions (4 -> 2 per 16 ranks).
+            let p0 = i8x16_swizzle(v, ctab_both(b0));
+            v128_store64_lane::<0>(p0, wp.cast());
             wp = wp.add(pc0);
-            let r1v = i8x16_swizzle(v, i8x16_add(ctab(b1), eight));
-            v128_store64_lane::<0>(r1v, wp.cast());
-            wp = wp.add(pc1);
-            let l0v = i8x16_swizzle(v, ctab(!b0));
-            v128_store64_lane::<0>(l0v, lp.cast());
+            v128_store64_lane::<1>(p0, lp.cast());
             lp = lp.add(8 - pc0);
-            let l1v = i8x16_swizzle(v, i8x16_add(ctab(!b1), eight));
-            v128_store64_lane::<0>(l1v, lp.cast());
+            let p1 = i8x16_swizzle(v, i8x16_add(ctab_both(b1), eight));
+            v128_store64_lane::<0>(p1, wp.cast());
+            wp = wp.add(pc1);
+            v128_store64_lane::<1>(p1, lp.cast());
             lp = lp.add(8 - pc1);
         }
         let mut i = n & !15;
@@ -856,10 +866,9 @@ pub(super) fn part_full(ranks: &mut [u8], right: &mut [u8], bm: &mut [u8], thr: 
             let bits = i8x16_bitmask(u8x16_gt(v, t)) as u8;
             *bmp = bits;
             let pc = bits.count_ones() as usize;
-            let c = i8x16_swizzle(v, ctab(bits));
-            v128_store64_lane::<0>(c, wp.cast());
-            let l = i8x16_swizzle(v, ctab(!bits));
-            v128_store64_lane::<0>(l, lp.cast());
+            let p = i8x16_swizzle(v, ctab_both(bits));
+            v128_store64_lane::<0>(p, wp.cast());
+            v128_store64_lane::<1>(p, lp.cast());
             wp = wp.add(pc);
             lp = lp.add(8 - pc);
             i += 8;

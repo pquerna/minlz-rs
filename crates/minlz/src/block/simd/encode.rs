@@ -625,11 +625,19 @@ impl<'a> Encoder<'a> {
     #[inline(always)]
     pub(super) fn put_bits(&mut self, (v, n): (u64, usize)) {
         // Store and advance without a branch, since the stores come at an irregular pace.
-        // raw has room, as the offsets of a chunk have at most 20 raw bits each.
+        // raw has room (RAW_SIZE + 3 bytes) for a 4-byte store at any index below RAW_SIZE.
         let acc = self.acc | v << (self.nacc & 63);
         let n = n + self.nacc;
         let i = self.n_raw & (RAW_SIZE - 1);
-        self.s.raw[i..i + 4].copy_from_slice(&(acc as u32).to_le_bytes());
+        // SAFETY: `s.raw` has `RAW_SIZE + 3` bytes and `i < RAW_SIZE`, so `i + 4 <= s.raw.len()`.
+        unsafe {
+            self.s
+                .raw
+                .as_mut_ptr()
+                .add(i)
+                .cast::<u32>()
+                .write_unaligned((acc as u32).to_le());
+        }
         let k = n >> 5;
         self.n_raw += k << 2;
         (self.acc, self.nacc) = (acc >> ((k << 5) & 63), n & 31);
