@@ -183,41 +183,57 @@ impl Table {
         // Every record codes a range of ranks, so prefix sums of the rank counts give the
         // symbol count of each node. Counts sum to at most MAX_BLOCK_SIZE (65535), so u32
         // halves the stack zeroing and uses native 32-bit ops on wasm32.
-        let mut cum = [0u32; 257];
+        let nr = usize::from(self.nranks);
+        let mut cum = [MaybeUninit::<u32>::uninit(); 257];
+        // SAFETY: cum[..nr + 1] is zeroed before any read/update; nr <= 256.
+        let c: &mut [u32] = unsafe {
+            let p = cum.as_mut_ptr().cast::<u32>();
+            core::ptr::write_bytes(p, 0, nr + 1);
+            core::slice::from_raw_parts_mut(p, nr + 1)
+        };
         let (lens, s2r) = (&self.lens[..h.len()], &self.s2r[..h.len()]);
         for (s, &f) in h.iter().enumerate() {
             if f != 0 {
                 if lens[s] == 0 {
                     return None;
                 }
-                cum[usize::from(s2r[s]) + 1] += f as u32;
+                c[usize::from(s2r[s]) + 1] += f as u32;
             }
         }
-        let c = &mut cum[..usize::from(self.nranks) + 1];
         for r in 1..c.len() {
             c[r] += c[r - 1];
         }
-        Some(self.node_size(&cum, 0, 0, usize::from(self.nranks)))
+        Some(self.node_size(c, 0, 0, nr))
     }
 
     /// Returns the size of the regions the encoder walk writes for record rec, which codes
-    /// the ranks lo..hi-1.
-    fn node_size(&self, cum: &[u32; 257], rec: usize, lo: usize, hi: usize) -> usize {
-        let n = (cum[hi] - cum[lo]) as usize;
-        if n == 0 {
-            return 0;
-        }
-        let r = self.sched[rec];
-        let bm = (n + 7) >> 3;
-        match r.kind() {
-            KIND_FLAT => (n * usize::from(r.flat_depth()) + 7) >> 3,
-            KIND_BOTH => bm,
-            KIND_LEAF_LEFT => 2 + bm + self.node_size(cum, rec + 1, lo + 1, hi),
-            _ => {
-                let mid = usize::from(r.param) + 1;
-                2 + bm
-                    + self.node_size(cum, rec + 1, lo, mid)
-                    + self.node_size(cum, rec + usize::from(r.right), mid, hi)
+    /// the ranks lo..hi-1. Loops iteratively down `KIND_LEAF_LEFT` spines and right tails.
+    fn node_size(&self, cum: &[u32], mut rec: usize, mut lo: usize, hi: usize) -> usize {
+        let mut total = 0usize;
+        loop {
+            let n = (cum[hi] - cum[lo]) as usize;
+            if n == 0 {
+                return total;
+            }
+            let r = self.sched[rec];
+            let bm = (n + 7) >> 3;
+            match r.kind() {
+                KIND_FLAT => return total + ((n * usize::from(r.flat_depth()) + 7) >> 3),
+                KIND_BOTH => return total + bm,
+                KIND_LEAF_LEFT => {
+                    total += 2 + bm;
+                    rec += 1;
+                    lo += 1;
+                }
+                _ => {
+                    let mid = usize::from(r.param) + 1;
+                    total += 2 + bm;
+                    if cum[mid] != cum[lo] {
+                        total += self.node_size(cum, rec + 1, lo, mid);
+                    }
+                    rec += usize::from(r.right);
+                    lo = mid;
+                }
             }
         }
     }

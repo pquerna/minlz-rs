@@ -1207,8 +1207,7 @@ fn log2_u32(x: u32) -> usize {
 impl Coder {
     /// histogram sets hist[..syms] to the counts of v, whose values are below syms.
     pub(super) fn histogram(&mut self, v: &[u8], syms: usize) {
-        self.hist[..syms].fill(0);
-        self.pv.histogram(&mut self.hist, v);
+        self.pv.histogram_set(&mut self.hist, v, syms);
     }
 
     /// Returns the estimated size of lits in bits.
@@ -1349,22 +1348,23 @@ impl Coder {
                 if hdr > 0 {
                     o[..2].copy_from_slice(&(v.len() as u16).to_le_bytes());
                 }
-                if self.pv.encode(&mut o[hdr..], v, pt).is_ok() {
-                    put_uvarint(recs, (size << 3 | mode) as u64);
-                    out.n += size;
-                    if let Pick::Tmp(i) = pick {
-                        recs.extend_from_slice(&self.tmp[i].b[..n]);
-                        if reuse_cur {
-                            self.cur[k].mode = mode;
-                            self.cur[k].n = n;
-                            self.cur[k].b[..n].copy_from_slice(&self.tmp[i].b[..n]);
-                        } else {
-                            core::mem::swap(&mut self.cur[k], &mut self.tmp[i]);
-                        }
-                        self.have[k] = true;
+                // block_size above already verified pt.valid(), 1 <= v.len() <= MAX_BLOCK_SIZE,
+                // and that every symbol present in v has a code in pt.
+                self.pv.encode_checked(&mut o[hdr..], v, pt, syms);
+                put_uvarint(recs, (size << 3 | mode) as u64);
+                out.n += size;
+                if let Pick::Tmp(i) = pick {
+                    recs.extend_from_slice(&self.tmp[i].b[..n]);
+                    if reuse_cur {
+                        self.cur[k].mode = mode;
+                        self.cur[k].n = n;
+                        self.cur[k].b[..n].copy_from_slice(&self.tmp[i].b[..n]);
+                    } else {
+                        core::mem::swap(&mut self.cur[k], &mut self.tmp[i]);
                     }
-                    return;
+                    self.have[k] = true;
                 }
+                return;
             }
         }
         if room < v.len() {
