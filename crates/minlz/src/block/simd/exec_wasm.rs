@@ -113,3 +113,108 @@ pub(crate) fn off_stats(b: &[u8]) -> (usize, usize, bool) {
     }
     (hsum(bits), n, !bad)
 }
+
+// ---------------------------------------------------------------------------------------
+// Operation loop.
+
+use super::decode::Chunk;
+use super::{MAX_LEN, OFF_TAB};
+
+/// Returns the `nb` raw bits of `raw` at bit `pos`.
+#[inline(always)]
+unsafe fn raw_bits(raw: *const u8, pos: usize, nb: usize) -> usize {
+    // SAFETY: the caller guarantees 8 readable bytes from byte pos >> 3.
+    let v = unsafe { core::ptr::read_unaligned(raw.add(pos >> 3).cast::<u64>()) };
+    ((v >> (pos & 7)) & ((1 << nb) - 1)) as usize
+}
+
+/// Copies 32 bytes, both halves loaded before either is stored, as the portable loop's
+/// `load256`/`store256` pair does: overlapping matches need every source byte of a step to be
+/// the value before the step.
+#[inline(always)]
+unsafe fn copy32(dst: *mut u8, src: *const u8) {
+    // SAFETY: the caller guarantees 32 readable and 32 writable bytes.
+    unsafe {
+        let (a, b) = (ld16(src), ld16(src.add(16)));
+        v128_store(dst.cast(), a);
+        v128_store(dst.add(16).cast(), b);
+    }
+}
+
+/// Runs the first `n` operations of `c`, which has neither delta literals nor the no-overlap
+/// flag, as [`exec_go`](super::exec::exec_go) does, through raw pointers.
+///
+/// The portable loop indexes slices so a broken memory rule panics; the rules in
+/// [`exec`](super::exec) already guarantee the slack the vector tiers rely on, so a tier that
+/// checks them once per chunk can drop the per-operation bounds checks, which also keeps them
+/// from blocking hoists.
+///
+/// # Safety
+///
+/// As for [`Tier::exec`](super::exec::Tier::exec): the caller keeps memory rules 1 and 2 and
+/// passes a `c` whose counts are at least what its first `n` tokens read.
+pub(super) unsafe fn exec(dst: &mut [u8], lits: &[u8], c: &Chunk, n: usize, st: &mut [usize; 4]) {
+    let (mut d, mut l, mut last) = (st[0], st[1], st[2]);
+    let (mut li, mut oi, mut gi, mut pos) = (0, 0, 0, 0);
+    let (dp, lp) = (dst.as_mut_ptr(), lits.as_ptr());
+    let (tokp, llp, offp, escp, rawp) = (
+        c.tok.as_ptr(),
+        c.ll.as_ptr(),
+        c.offc.as_ptr(),
+        c.esc.as_ptr(),
+        c.raw.as_ptr(),
+    );
+    // SAFETY: the caller's counts cover every stream read below, and rules 1 and 2 cover the
+    // copies' read and write slack; the cursors stay inside dst and lits.
+    unsafe {
+        for k in 0..n {
+            let t = *tokp.add(k);
+            let lit = (t as usize >> 1) & 1;
+            let nrep = (t as usize & 1) ^ 1;
+            let mut ll = *llp.add(li) as usize & lit.wrapping_neg();
+            li += lit;
+            let ot = *OFF_TAB.get_unchecked(*offp.add(oi) as usize);
+            oi += nrep;
+            let nb = (ot >> 24) as usize;
+            let o = (ot & 0xffffff) as usize + raw_bits(rawp, pos, nb);
+            pos += nb & nrep.wrapping_neg();
+            copy32(dp.add(d), lp.add(l));
+            if ll > MAX_LEN {
+                ll += *escp.add(gi) as usize;
+                gi += 1;
+                let mut j = 32;
+                while j < ll {
+                    copy32(dp.add(d + j), lp.add(l + j));
+                    j += 32;
+                }
+            }
+            d += ll;
+            l += ll;
+            if nrep != 0 {
+                last = o;
+            }
+            let r = last.min(d);
+            let mut ml = (t >> 2) as usize;
+            if ml > MAX_LEN {
+                ml += *escp.add(gi) as usize;
+                gi += 1;
+                if r < MAX_LEN {
+                    st[3] = 1;
+                }
+            }
+            if r < ml.min(MAX_LEN) {
+                for j in 0..ml {
+                    *dp.add(d + j) = *dp.add(d - r + j);
+                }
+            } else {
+                let mut j = 0;
+                while j < ml.max(1) {
+                    copy32(dp.add(d + j), dp.add(d - r + j));
+                    j += 32;
+                }
+            }
+            d += ml;
+        }
+    }
+    st[..3].copy_from_slice(&[d, l, last]);
+}

@@ -413,7 +413,12 @@ impl Tier {
             }
             #[cfg(not(all(target_arch = "aarch64", target_endian = "little", not(miri))))]
             Tier::NeonBatch | Tier::Neon => exec_go(dst, lits, c, n, st),
-            // The stream stats are SIMD; the operation loop is still the portable one.
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+            Tier::Wasm if !c.delta && !c.flat => {
+                // SAFETY: the caller keeps the CPU and memory rules (see # Safety).
+                unsafe { super::exec_wasm::exec(dst, lits, c, n, st) }
+            }
+            // Delta literals and the no-overlap flag still run the portable loop.
             Tier::Wasm => exec_go(dst, lits, c, n, st),
             Tier::Go => exec_go(dst, lits, c, n, st),
         }
@@ -769,7 +774,7 @@ fn store256(b: &mut [u8], i: usize, v: [u8; 32]) {
 
 /// Returns the nb raw bits of raw at bit pos.
 #[inline(always)]
-fn raw_bits(raw: &[u8], pos: usize, nb: usize) -> usize {
+pub(super) fn raw_bits(raw: &[u8], pos: usize, nb: usize) -> usize {
     ((load64(raw, pos >> 3) >> (pos & 7)) & ((1 << nb) - 1)) as usize
 }
 
