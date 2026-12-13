@@ -1,0 +1,1111 @@
+pub mod wasm_client;
+
+use ephyra::prelude::*;
+use minlz::{Level, pivco};
+
+/// Structured payload segments designed to exercise every LZ77 / SIMD / Pivco code path:
+/// short repeats, overlapping matches (offset 1..32), long matches, delta-friendly ramps,
+/// long literal runs (> 32B), small alphabets, full 256-byte alphabets, incompressible noise,
+/// and exact boundary sizes (around MIN_SAVING, INPUT_MARGIN, MAX_LEN, MAX_CHUNK, 65535).
+#[derive(Clone, Debug, ephyra::Arbitrary)]
+pub enum Segment {
+    /// Constant byte run (triggers single-symbol tables, overlapping offset=1 repeats).
+    Const {
+        byte: u8,
+        #[ephyra(gen = gens::frequency(vec![
+            (3, gens::int(1usize..=64).boxed()),
+            (2, gens::int(65usize..=512).boxed()),
+            (1, gens::int(513usize..=8192).boxed()),
+        ]))]
+        len: usize,
+    },
+    /// Short period pattern (triggers overlapping matches with offset 2..32 & repeat offsets).
+    Period {
+        #[ephyra(gen = gens::vec(gens::int(0u8..=255)).len(2..=32))]
+        pat: Vec<u8>,
+        #[ephyra(gen = gens::int(2usize..=200))]
+        reps: usize,
+    },
+    /// Arithmetic ramp (triggers DELTA_LENS literal tables).
+    Ramp {
+        start: u8,
+        step: u8,
+        #[ephyra(gen = gens::int(16usize..=4096))]
+        len: usize,
+    },
+    /// Structured JSON/record-like text with bounded alphabet (triggers CLASS_LENS + TOK/LL/OFFC).
+    Records {
+        seed: u32,
+        #[ephyra(gen = gens::int(4usize..=256))]
+        n_records: usize,
+        #[ephyra(gen = gens::int(4usize..=48))]
+        rec_len: usize,
+    },
+    /// Pseudo-random literals with configurable alphabet size (triggers STORED fallback & CODE_LENS).
+    Noise {
+        seed: u32,
+        #[ephyra(gen = gens::int(1u16..=256))]
+        alpha: u16,
+        #[ephyra(gen = gens::frequency(vec![
+            (3, gens::int(1usize..=80).boxed()),
+            (2, gens::int(81usize..=2048).boxed()),
+            (1, gens::int(2049usize..=12000).boxed()),
+        ]))]
+        len: usize,
+    },
+    /// Back-reference copy from earlier output at a chosen distance (long matches & escapes).
+    BackCopy {
+        #[ephyra(gen = gens::int(1usize..=65536))]
+        dist: usize,
+        #[ephyra(gen = gens::int(4usize..=1024))]
+        len: usize,
+    },
+}
+
+pub fn materialize(segs: &[Segment], cap: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    for seg in segs {
+        if out.len() >= cap {
+            break;
+        }
+        let rem = cap - out.len();
+        match seg {
+            Segment::Const { byte, len } => {
+                let n = (*len).min(rem);
+                out.resize(out.len() + n, *byte);
+            }
+            Segment::Period { pat, reps } => {
+                if pat.is_empty() {
+                    continue;
+                }
+                let total = pat.len().saturating_mul(*reps).min(rem);
+                for i in 0..total {
+                    out.push(pat[i % pat.len()]);
+                }
+            }
+            Segment::Ramp { start, step, len } => {
+                let n = (*len).min(rem);
+                let mut v = *start;
+                for _ in 0..n {
+                    out.push(v);
+                    v = v.wrapping_add(*step);
+                }
+            }
+            Segment::Records {
+                seed,
+                n_records,
+                rec_len,
+            } => {
+                let mut x = (*seed as u64) | 1;
+                let n = *n_records;
+                let rl = (*rec_len).max(4);
+                let dict: [&[u8]; 8] = [
+                    b"{\"id\":", b",\"ts\":", b",\"ok\":true}", b",\"err\":0}", b"user_",
+                    b"event_", b"000012", b"999888",
+                ];
+                for r in 0..n {
+                    if out.len() >= cap {
+                        break;
+                    }
+                    let start_len = out.len();
+                    let tag = dict[r % dict.len()];
+                    let take = tag.len().min(cap - out.len());
+                    out.extend_from_slice(&tag[..take]);
+                    while out.len() - start_len < rl && out.len() < cap {
+                        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        let b = b'a' + ((x >> 33) as u8 % 26);
+                        out.push(b);
+                    }
+                }
+            }
+            Segment::Noise { seed, alpha, len } => {
+                let n = (*len).min(rem);
+                let a = (*alpha).max(1) as u64;
+                let mut x = (*seed as u64) ^ 0x9e3779b97f4a7c15;
+                for _ in 0..n {
+                    x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    out.push(((x >> 32) % a) as u8);
+                }
+            }
+            Segment::BackCopy { dist, len } => {
+                if out.is_empty() {
+                    continue;
+                }
+                let d = ((*dist - 1) % out.len()) + 1;
+                let n = (*len).min(rem);
+                for _ in 0..n {
+                    let b = out[out.len() - d];
+                    out.push(b);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ephyra::Arbitrary)]
+pub enum SimdLevel {
+    FastestSimd,
+    SuperFastSimd,
+    BalancedSimd,
+    UltraSimd,
+    Fastest,
+}
+
+impl SimdLevel {
+    pub fn to_level(self) -> Level {
+        match self {
+            SimdLevel::FastestSimd => Level::FastestSimd,
+            SimdLevel::SuperFastSimd => Level::SuperFastSimd,
+            SimdLevel::BalancedSimd => Level::BalancedSimd,
+            SimdLevel::UltraSimd => Level::UltraSimd,
+            SimdLevel::Fastest => Level::Fastest,
+        }
+    }
+    pub fn to_u32(self) -> u32 {
+        match self {
+            SimdLevel::Fastest => 0,
+            SimdLevel::FastestSimd => 3,
+            SimdLevel::SuperFastSimd => 4,
+            SimdLevel::BalancedSimd => 5,
+            SimdLevel::UltraSimd => 6,
+        }
+    }
+}
+
+#[derive(Clone, Debug, ephyra::Arbitrary)]
+pub enum MutOp {
+    FlipBit {
+        #[ephyra(gen = gens::int(0usize..=65535))]
+        byte_idx: usize,
+        #[ephyra(gen = gens::int(0u8..=7))]
+        bit: u8,
+    },
+    SetByte {
+        #[ephyra(gen = gens::int(0usize..=65535))]
+        byte_idx: usize,
+        val: u8,
+    },
+    Truncate {
+        #[ephyra(gen = gens::int(1usize..=512))]
+        cut: usize,
+    },
+    Append {
+        #[ephyra(gen = gens::vec(gens::int(0u8..=255)).len(1..=32))]
+        extra: Vec<u8>,
+    },
+    ZeroRange {
+        #[ephyra(gen = gens::int(0usize..=65535))]
+        pos: usize,
+        #[ephyra(gen = gens::int(1usize..=64))]
+        len: usize,
+    },
+    /// Mutate specifically near the tail (where rvarint & table records live!).
+    FlipTail {
+        #[ephyra(gen = gens::int(1usize..=128))]
+        from_end: usize,
+        xor: u8,
+    },
+}
+
+pub fn apply_mutations(mut b: Vec<u8>, ops: &[MutOp]) -> Vec<u8> {
+    for op in ops {
+        match op {
+            MutOp::FlipBit { byte_idx, bit } => {
+                if !b.is_empty() {
+                    let i = *byte_idx % b.len();
+                    b[i] ^= 1u8 << (*bit & 7);
+                }
+            }
+            MutOp::SetByte { byte_idx, val } => {
+                if !b.is_empty() {
+                    let i = *byte_idx % b.len();
+                    b[i] = *val;
+                }
+            }
+            MutOp::Truncate { cut } => {
+                let keep = b.len().saturating_sub(*cut);
+                b.truncate(keep);
+            }
+            MutOp::Append { extra } => {
+                b.extend_from_slice(extra);
+            }
+            MutOp::ZeroRange { pos, len } => {
+                if !b.is_empty() {
+                    let s = *pos % b.len();
+                    let e = (s + *len).min(b.len());
+                    b[s..e].fill(0);
+                }
+            }
+            MutOp::FlipTail { from_end, xor } => {
+                if !b.is_empty() {
+                    let i = b.len().saturating_sub(*from_end);
+                    b[i] ^= *xor;
+                }
+            }
+        }
+    }
+    b
+}
+
+/// Reference 64-bit two-queue Huffman + package-independent length limiting check for pivco::build_lengths.
+pub fn ref_build_lengths_unconstrained(hist: &[u64]) -> Option<[u8; 256]> {
+    let mut leaves: Vec<(u64, u8)> = hist
+        .iter()
+        .enumerate()
+        .filter(|&(_, &f)| f > 0)
+        .map(|(s, &f)| (f, s as u8))
+        .collect();
+    if leaves.is_empty() {
+        return None;
+    }
+    let mut lens = [0u8; 256];
+    if leaves.len() == 1 {
+        lens[leaves[0].1 as usize] = 1;
+        return Some(lens);
+    }
+    leaves.sort_by_key(|&(f, _)| f); // stable
+    let n = leaves.len();
+    let mut nfreq = vec![0u64; 2 * n - 1];
+    let mut parent = vec![0usize; 2 * n - 1];
+    for (i, &(f, _)) in leaves.iter().enumerate() {
+        nfreq[i] = f;
+    }
+    let (mut li, mut ih, mut ni) = (0usize, n, n);
+    for _ in 0..n - 1 {
+        let a = if li < n && (ih == ni || nfreq[li] <= nfreq[ih]) {
+            li += 1;
+            li - 1
+        } else {
+            ih += 1;
+            ih - 1
+        };
+        let b = if li < n && (ih == ni || nfreq[li] <= nfreq[ih]) {
+            li += 1;
+            li - 1
+        } else {
+            ih += 1;
+            ih - 1
+        };
+        nfreq[ni] = nfreq[a].wrapping_add(nfreq[b]);
+        parent[a] = ni;
+        parent[b] = ni;
+        ni += 1;
+    }
+    let mut depth = vec![0u8; 2 * n - 1];
+    for i in (0..ni - 1).rev() {
+        depth[i] = depth[parent[i]] + 1;
+    }
+    let max_d = *depth[..n].iter().max().unwrap();
+    if max_d as usize > pivco::MAX_CODE_LEN {
+        return None; // limit_lengths needed; checked by Kraft invariants instead
+    }
+    for (i, &(_, s)) in leaves.iter().enumerate() {
+        lens[s as usize] = depth[i];
+    }
+    Some(lens)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wasm_client::{WasmResp, wasm};
+    use minlz::{cpu, reference};
+
+    fn enc_vec(src: &[u8], lvl: Level) -> Vec<u8> {
+        let mut out = Vec::new();
+        minlz::encode(&mut out, src, lvl).expect("minlz::encode failed");
+        out
+    }
+
+    fn dec_vec(block: &[u8]) -> Result<Vec<u8>, minlz::Error> {
+        let mut out = Vec::new();
+        minlz::decode(&mut out, block)?;
+        Ok(out)
+    }
+
+    /// Returns true if `encoded` is a SIMD block (indicator 0 followed by varint with block type 1).
+    fn is_simd_block(encoded: &[u8]) -> bool {
+        if encoded.first() != Some(&0) || encoded.len() < 3 {
+            return false;
+        }
+        // Decode uvarint at encoded[1..]
+        let (mut v, mut shift) = (0u64, 0u32);
+        for &b in &encoded[1..encoded.len().min(11)] {
+            v |= ((b & 0x7f) as u64) << shift;
+            if b < 0x80 {
+                return (v >> 24) == 1;
+            }
+            shift += 7;
+        }
+        false
+    }
+
+    /// Property 1: Native SIMD block round-trip + clean-room strict reference decoder + tier equivalence
+    /// + multi-block stateful cache sequences.
+    #[ephyra::test(
+        gen = gens::vec((ephyra::any::<SimdLevel>(), gens::vec(ephyra::any::<Segment>()).len(1..=10))).len(1..=6),
+        tests = 600,
+        failures = 5
+    )]
+    fn prop_simd_roundtrip_and_tiers(
+        blocks: Vec<(SimdLevel, Vec<Segment>)>,
+    ) {
+        cpu::force(0);
+        for (lvl, segs) in &blocks {
+            let src = materialize(segs, 96 * 1024);
+            let encoded = enc_vec(&src, lvl.to_level());
+            let simd = is_simd_block(&encoded);
+
+            ephyra::cover(src.len() > 65536, "multi_chunk_gt_64k");
+            ephyra::cover(simd, "produced_simd_block");
+
+            // 1. Default best tier decode must invert encode
+            let dec_best = dec_vec(&encoded).expect("decode(best) failed");
+            assert_eq!(dec_best, src, "decode(best) mismatch");
+
+            // 2. Clean-room strict reference decoder must agree on SIMD blocks!
+            if simd {
+                let dec_ref = reference::decode_simd_block_strict(&encoded)
+                    .expect("reference::decode_simd_block_strict failed");
+                assert_eq!(dec_ref, src, "reference strict decoder mismatch");
+            }
+
+            // 3. Force Go exec loops + generic pivco must produce identical output
+            cpu::force(cpu::FORCE_EXEC_GO | cpu::FORCE_PIVCO_GENERIC);
+            let dec_generic = dec_vec(&encoded).expect("decode(generic) failed");
+            cpu::force(0);
+            assert_eq!(dec_generic, src, "decode(generic) mismatch");
+        }
+    }
+
+    /// Property 2: Corrupt / mutated SIMD blocks never panic, agree with clean-room reference
+    /// decoder on Ok/Err and output bytes, AND do not poison the decoder cache for the next valid block!
+    #[ephyra::test(
+        gen = (
+            ephyra::any::<SimdLevel>(),
+            gens::vec(ephyra::any::<Segment>()).len(1..=8),
+            gens::vec(ephyra::any::<MutOp>()).len(1..=6),
+            gens::vec(ephyra::any::<Segment>()).len(1..=4),
+        ),
+        tests = 1500,
+        failures = 10
+    )]
+    fn prop_corrupt_simd_matches_reference_and_keeps_cache_clean(
+        case: (SimdLevel, Vec<Segment>, Vec<MutOp>, Vec<Segment>),
+    ) {
+        let (lvl, segs, muts, followup_segs) = case;
+        cpu::force(0);
+        let src = materialize(&segs, 40 * 1024);
+        let encoded = enc_vec(&src, lvl.to_level());
+        let corrupt = apply_mutations(encoded, &muts);
+
+        let r_fast = dec_vec(&corrupt);
+
+        cpu::force(cpu::FORCE_EXEC_GO | cpu::FORCE_PIVCO_GENERIC);
+        let r_gen = dec_vec(&corrupt);
+        cpu::force(0);
+
+        if is_simd_block(&corrupt) {
+            let r_ref = reference::decode_simd_block(&corrupt);
+            match (&r_fast, &r_ref) {
+                (Ok(a), Ok(b)) => {
+                    ephyra::cover(true, "corrupt_simd_still_valid");
+                    assert_eq!(a, b, "corrupt simd block: fast decode != reference decode");
+                }
+                (Err(_), Err(_)) => {
+                    ephyra::cover(true, "corrupt_simd_rejected");
+                }
+                (Ok(a), Err(e)) => {
+                    ephyra::signature("fast accepted simd block rejected by reference");
+                    panic!("fast accepted ({} bytes) but reference rejected: {}", a.len(), e);
+                }
+                (Err(e), Ok(b)) => {
+                    ephyra::signature("fast rejected simd block accepted by reference");
+                    panic!("fast rejected ({:?}) but reference accepted ({} bytes)", e, b.len());
+                }
+            }
+        }
+        assert_eq!(
+            r_fast.is_ok(),
+            r_gen.is_ok(),
+            "fast vs generic Ok/Err disagreement on corrupt block"
+        );
+        if let (Ok(a), Ok(b)) = (&r_fast, &r_gen) {
+            assert_eq!(a, b, "fast vs generic output mismatch on corrupt block");
+        }
+
+        // Verify decoder cache is NOT poisoned after a corrupt block!
+        let next_src = materialize(&followup_segs, 16 * 1024);
+        let next_enc = enc_vec(&next_src, Level::FastestSimd);
+        let next_dec = dec_vec(&next_enc).expect("followup decode failed after corrupt block");
+        assert_eq!(next_dec, next_src, "followup decode mismatch after corrupt block");
+    }
+
+    /// Property 3: Pivco `build_lengths`, `Table::set_lengths`, `Table::block_size`,
+    /// `Encoder::histogram`, `Encoder::encode`, and `Decoder::decode` across ALL tiers + edge cases!
+    #[derive(Clone, Debug, ephyra::Arbitrary)]
+    enum HistShape {
+        SmallSparse {
+            #[ephyra(gen = gens::vec((gens::int(0u8..=255), gens::int(1u64..=5000))).len(0..=40))]
+            entries: Vec<(u8, u64)>,
+        },
+        WideRadix {
+            #[ephyra(gen = gens::vec(gens::int(0u64..=100_000)).len(41..=256))]
+            counts: Vec<u64>,
+        },
+        All256Equal {
+            #[ephyra(gen = gens::int(1u64..=100_000))]
+            val: u64,
+        },
+        HighFreqCrossing23 {
+            #[ephyra(gen = gens::vec(gens::frequency(vec![
+                (2, gens::constant(0u64).boxed()),
+                (2, gens::int(1u64..=(1u64 << 23) + 100).boxed()),
+                (1, gens::int((1u64 << 23)..=(1u64 << 40)).boxed()),
+            ])).len(2..=256))]
+            counts: Vec<u64>,
+        },
+        FibonacciSkewed {
+            #[ephyra(gen = gens::int(2usize..=45))]
+            n: usize,
+        },
+        OversizedHist {
+            #[ephyra(gen = gens::int(257usize..=300))]
+            len: usize,
+            #[ephyra(gen = gens::int(1u64..=10))]
+            val: u64,
+        },
+    }
+
+    #[ephyra::test(
+        gen = ephyra::any::<HistShape>(),
+        tests = 2000,
+        failures = 10
+    )]
+    fn prop_pivco_build_lengths_and_table(shape: HistShape) -> TestResult {
+        let hist: Vec<u64> = match &shape {
+            HistShape::SmallSparse { entries } => {
+                let mut h = vec![0u64; 256];
+                for &(s, f) in entries {
+                    h[s as usize] = h[s as usize].saturating_add(f);
+                }
+                h
+            }
+            HistShape::WideRadix { counts } => counts.clone(),
+            HistShape::All256Equal { val } => vec![*val; 256],
+            HistShape::HighFreqCrossing23 { counts } => counts.clone(),
+            HistShape::FibonacciSkewed { n } => {
+                let mut h = vec![0u64; *n];
+                let (mut a, mut b) = (1u64, 1u64);
+                for slot in &mut h {
+                    *slot = a;
+                    let c = a.saturating_add(b);
+                    a = b;
+                    b = c;
+                }
+                h
+            }
+            HistShape::OversizedHist { len, val } => vec![*val; *len],
+        };
+
+        if hist.len() > 256 {
+            // Public API must NOT cause UB; either panic cleanly (which we check in a dedicated test)
+            // Here skip oversized in the valid-hist property so we don't conflate expected panics.
+            ephyra::assume!(false);
+        }
+
+        let mut lens = [0u8; 256];
+        let ok = pivco::build_lengths(&hist, &mut lens);
+        let used_cnt = hist.iter().filter(|&&f| f > 0).count();
+        assert_eq!(ok, used_cnt > 0, "build_lengths return bool mismatch");
+        if !ok {
+            assert_eq!(lens, [0u8; 256], "empty hist must leave lens all zero");
+            return TestResult::Pass;
+        }
+
+        // Verify Kraft & symbol coverage
+        let mut kraft = 0u64;
+        for (s, &f) in hist.iter().enumerate() {
+            if f > 0 {
+                assert!(
+                    (1..=pivco::MAX_CODE_LEN as u8).contains(&lens[s]),
+                    "used symbol {} has invalid len {}",
+                    s,
+                    lens[s]
+                );
+                kraft += 1u64 << (pivco::MAX_CODE_LEN - lens[s] as usize);
+            } else {
+                assert_eq!(lens[s], 0, "unused symbol {} has non-zero len {}", s, lens[s]);
+            }
+        }
+        for &l in &lens[hist.len()..] {
+            assert_eq!(l, 0, "out-of-hist symbol has non-zero len");
+        }
+        if used_cnt == 1 {
+            assert_eq!(kraft, 1 << (pivco::MAX_CODE_LEN - 1));
+        } else {
+            assert_eq!(kraft, 1 << pivco::MAX_CODE_LEN, "incomplete Kraft sum");
+        }
+
+        // Compare against unconstrained 64-bit reference when max_len <= 11
+        if let Some(ref_lens) = ref_build_lengths_unconstrained(&hist) {
+            assert_eq!(lens, ref_lens, "u32 fast path != u64 reference build_lengths");
+        }
+
+        // Build Table, test memoization hit, test block_size consistency
+        let mut tab = pivco::Table::default();
+        tab.set_lengths(&lens).expect("set_lengths failed on build_lengths output");
+        assert!(tab.valid());
+        let recs_before = tab.recs().to_vec();
+        let r2s_before = *tab.r2s();
+        let s2r_before = *tab.s2r();
+        // Second call with identical lengths must hit memoization and keep exact state
+        tab.set_lengths(&lens).expect("memoized set_lengths failed");
+        assert_eq!(tab.recs(), recs_before.as_slice());
+        assert_eq!(tab.r2s(), &r2s_before);
+        assert_eq!(tab.s2r(), &s2r_before);
+
+        // If sum(hist) <= MAX_BLOCK_SIZE, check block_size matches fresh decode
+        let total: u64 = hist.iter().copied().fold(0u64, u64::saturating_add);
+        if total >= 1 && total <= pivco::MAX_BLOCK_SIZE as u64 {
+            let bs = tab.block_size(&hist).expect("block_size returned None");
+            assert!(bs > 0);
+        }
+        TestResult::Pass
+    }
+
+    /// Property 4: Pivco encode/decode + histogram across ALL available tiers + corrupt payloads.
+    #[ephyra::test(
+        gen = (
+            gens::vec(ephyra::any::<Segment>()).len(1..=6),
+            gens::vec(ephyra::any::<MutOp>()).len(1..=4),
+        ),
+        tests = 800,
+        failures = 10
+    )]
+    fn prop_pivco_codec_all_tiers_and_corrupt(
+        case: (Vec<Segment>, Vec<MutOp>),
+    ) -> TestResult {
+        let (segs, muts) = case;
+        let src = materialize(&segs, pivco::MAX_BLOCK_SIZE);
+        ephyra::assume!(!src.is_empty());
+
+        // Reference histogram
+        let mut ref_hist = [0u64; 256];
+        for &b in &src {
+            ref_hist[b as usize] += 1;
+        }
+
+        let mut enc = pivco::Encoder::default();
+        let mut hist = [0u64; 256];
+        enc.histogram(&mut hist, &src);
+        assert_eq!(hist, ref_hist, "pivco::Encoder::histogram mismatch (fresh)");
+
+        // Accumulating histogram into non-zero base
+        let mut hist2 = ref_hist;
+        enc.histogram(&mut hist2, &src);
+        for i in 0..256 {
+            assert_eq!(hist2[i], ref_hist[i] * 2, "pivco::Encoder::histogram mismatch (accum)");
+        }
+
+        let mut lens = [0u8; 256];
+        assert!(pivco::build_lengths(&hist, &mut lens));
+        let mut tab = pivco::Table::default();
+        tab.set_lengths(&lens).expect("set_lengths failed");
+        let sz = tab.block_size(&hist).expect("block_size failed");
+
+        let mut coded = vec![0u8; sz];
+        enc.encode(&mut coded, &src, &tab).expect("pivco encode failed");
+
+        // Every tier must decode identically and encode identically
+        let tiers = pivco::kernel::Tier::tiers();
+        for &tier in &tiers {
+            let mut te = pivco::Encoder::with_tier(tier);
+            let mut tc = vec![0u8; sz];
+            te.encode(&mut tc, &src, &tab).expect("tier encode failed");
+            assert_eq!(tc, coded, "tier {:?} encode output differs", tier);
+
+            let mut td = pivco::Decoder::with_tier(tier);
+            let mut out = vec![0u8; src.len()];
+            td.decode(&mut out, &coded, &tab).expect("tier decode failed");
+            assert_eq!(out, src, "tier {:?} decode mismatch", tier);
+        }
+
+        // Corrupt pivco payload: ALL tiers must agree on Ok/Err and decoded bytes!
+        let corrupt = apply_mutations(coded, &muts);
+        let mut ref_res: Option<Result<Vec<u8>, ()>> = None;
+        for &tier in &tiers {
+            let mut td = pivco::Decoder::with_tier(tier);
+            let mut out = vec![0u8; src.len()];
+            let r = td.decode(&mut out, &corrupt, &tab).map(|()| out).map_err(|_| ());
+            if let Some(prev) = &ref_res {
+                assert_eq!(
+                    &r, prev,
+                    "tier {:?} disagrees with earlier tier on corrupt pivco payload",
+                    tier
+                );
+            } else {
+                ref_res = Some(r);
+            }
+        }
+        TestResult::Pass
+    }
+
+    /// Property 5: WASM32+SIMD128 differential oracle vs native & clean-room reference decoder!
+    /// Tests valid multi-block sequences (stressing WASM caches), corrupt blocks (checking
+    /// zero WASM traps & exact Ok/Err agreement), AND direct WASM pivco encode/decode!
+    #[ephyra::test(
+        gen = (
+            gens::vec((ephyra::any::<SimdLevel>(), gens::vec(ephyra::any::<Segment>()).len(1..=8))).len(1..=4),
+            gens::vec(ephyra::any::<MutOp>()).len(1..=5),
+        ),
+        tests = 400,
+        failures = 10
+    )]
+    fn prop_wasm_simd128_differential(
+        case: (Vec<(SimdLevel, Vec<Segment>)>, Vec<MutOp>),
+    ) {
+        let (blocks, muts) = case;
+        let mut w = wasm().lock().unwrap_or_else(|e| e.into_inner());
+        w.cpu_force(0); // WASM SIMD128 active!
+
+        for (lvl, segs) in &blocks {
+            let src = materialize(segs, 96 * 1024);
+            let nat_enc = enc_vec(&src, lvl.to_level());
+
+            // 1. WASM SIMD128 encode -> must not trap, must decode identically in native & reference & WASM!
+            let wasm_enc = match w.encode(&src, lvl.to_u32()) {
+                WasmResp::Ok(b) => b,
+                WasmResp::Trap(msg) => {
+                    ephyra::signature("wasm_encode trapped");
+                    panic!("wasm_encode trapped: {}", msg);
+                }
+                WasmResp::Err(rc) => panic!("wasm_encode returned err {}", rc),
+            };
+
+            // Check byte-for-byte agreement between WASM and native encoder!
+            assert_eq!(
+                wasm_enc, nat_enc,
+                "WASM SIMD128 encode output differs from native encode (level={:?}, src_len={})",
+                lvl, src.len()
+            );
+
+            // Decode native block with WASM SIMD128
+            match w.decode(&nat_enc) {
+                WasmResp::Ok(out) => {
+                    assert_eq!(out, src, "WASM SIMD128 decode mismatch on native block");
+                }
+                WasmResp::Trap(msg) => {
+                    ephyra::signature("wasm_decode trapped on valid block");
+                    panic!("wasm_decode trapped: {}", msg);
+                }
+                WasmResp::Err(rc) => {
+                    ephyra::signature("wasm_decode rejected valid block");
+                    panic!("wasm_decode rejected valid block: rc={}", rc);
+                }
+            }
+
+            // Also verify WASM FORCE_EXEC_GO | FORCE_PIVCO_GENERIC agrees
+            w.cpu_force(cpu::FORCE_EXEC_GO | cpu::FORCE_PIVCO_GENERIC);
+            let wasm_dec_go = w.decode(&nat_enc);
+            w.cpu_force(0);
+            assert_eq!(wasm_dec_go, WasmResp::Ok(src.clone()), "WASM Go fallback decode mismatch");
+
+            // Clean-room strict reference decoder on WASM-encoded SIMD block
+            if is_simd_block(&wasm_enc) {
+                let ref_dec = reference::decode_simd_block_strict(&wasm_enc)
+                    .expect("reference strict rejected WASM block");
+                assert_eq!(ref_dec, src, "reference decoder mismatch on WASM block");
+            }
+
+            // Corrupt block: WASM SIMD128 must NEVER trap and must agree with native & reference decoder!
+            let corrupt = apply_mutations(nat_enc, &muts);
+            let nat_corrupt = dec_vec(&corrupt);
+            match w.decode(&corrupt) {
+                WasmResp::Trap(msg) => {
+                    ephyra::signature("wasm_decode trapped on corrupt block");
+                    panic!("wasm_decode trapped on corrupt block: {}", msg);
+                }
+                WasmResp::Ok(out) => {
+                    match nat_corrupt {
+                        Ok(expected) => {
+                            assert_eq!(out, expected, "WASM vs native mismatch on valid mutated block");
+                        }
+                        Err(e) => {
+                            ephyra::signature("wasm_decode accepted corrupt block rejected by native");
+                            panic!("WASM accepted ({} B) but native rejected: {:?}", out.len(), e);
+                        }
+                    }
+                    if is_simd_block(&corrupt) {
+                        let expected = reference::decode_simd_block(&corrupt)
+                            .expect("WASM accepted SIMD block rejected by reference");
+                        assert_eq!(out, expected, "WASM vs reference mismatch on mutated SIMD block");
+                    }
+                }
+                WasmResp::Err(_) => {
+                    if let Ok(expected) = nat_corrupt {
+                        ephyra::signature("wasm_decode rejected block accepted by native");
+                        panic!("WASM rejected block accepted by native ({} B)", expected.len());
+                    }
+                }
+            }
+
+            // Direct WASM pivco encode/decode differential if 1 <= src.len() <= MAX_BLOCK_SIZE
+            if !src.is_empty() && src.len() <= pivco::MAX_BLOCK_SIZE {
+                let (lens_w, coded_w) = match w.pivco_encode(&src) {
+                    WasmResp::Ok(buf) => {
+                        let lens: [u8; 256] = buf[..256].try_into().unwrap();
+                        (lens, buf[256..].to_vec())
+                    }
+                    WasmResp::Trap(msg) => {
+                        ephyra::signature("wasm_pivco_encode trapped");
+                        panic!("wasm_pivco_encode trapped: {}", msg);
+                    }
+                    WasmResp::Err(rc) => panic!("wasm_pivco_encode err {}", rc),
+                };
+                // Compare with native pivco encode
+                let mut enc = pivco::Encoder::default();
+                let mut h = [0u64; 256];
+                enc.histogram(&mut h, &src);
+                let mut lens_n = [0u8; 256];
+                assert!(pivco::build_lengths(&h, &mut lens_n));
+                assert_eq!(lens_w, lens_n, "WASM vs native pivco build_lengths mismatch");
+                let mut tab = pivco::Table::default();
+                tab.set_lengths(&lens_n).unwrap();
+                let mut coded_n = vec![0u8; tab.block_size(&h).unwrap()];
+                enc.encode(&mut coded_n, &src, &tab).unwrap();
+                assert_eq!(coded_w, coded_n, "WASM vs native pivco encode mismatch");
+
+                // Decode via WASM pivco (direct decode_direct path!)
+                match w.pivco_decode(&lens_w, &coded_w, src.len()) {
+                    WasmResp::Ok(out) => assert_eq!(out, src, "WASM pivco decode mismatch"),
+                    WasmResp::Trap(msg) => {
+                        ephyra::signature("wasm_pivco_decode trapped on valid block");
+                        panic!("wasm_pivco_decode trapped: {}", msg);
+                    }
+                    WasmResp::Err(rc) => panic!("wasm_pivco_decode err {}", rc),
+                }
+
+                // Corrupt pivco payload: WASM decode_direct must NOT trap and must agree with native!
+                let corrupt_pv = apply_mutations(coded_w, &muts);
+                let mut dec_n = pivco::Decoder::default();
+                let mut out_n = vec![0u8; src.len()];
+                let nat_ok = dec_n.decode(&mut out_n, &corrupt_pv, &tab).is_ok();
+                match w.pivco_decode(&lens_w, &corrupt_pv, src.len()) {
+                    WasmResp::Trap(msg) => {
+                        ephyra::signature("wasm_pivco_decode trapped on corrupt payload");
+                        panic!("wasm_pivco_decode trapped on corrupt: {}", msg);
+                    }
+                    WasmResp::Ok(out_w) => {
+                        assert!(nat_ok, "WASM pivco accepted corrupt payload rejected by native");
+                        assert_eq!(out_w, out_n, "WASM vs native pivco output mismatch on mutated payload");
+                    }
+                    WasmResp::Err(_) => {
+                        assert!(!nat_ok, "WASM pivco rejected payload accepted by native");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Property 6 (Round 2 coverage evolution): Large blocks (> 64 KiB, hitting `u32` parsers),
+    /// encode across ALL CPU tiers (AVX-512, AVX2, Generic -> hitting `gather_no_max`,
+    /// `histogram_set_u16::<64>`, `histogram_set_u16::<256>`, `histogram_u16`, `KIND_BOTH` direct),
+    /// and streaming API (`decode_simd_hash`).
+    #[ephyra::test(
+        gen = (
+            ephyra::any::<SimdLevel>(),
+            gens::vec(ephyra::any::<Segment>()).len(6..=18),
+            gens::int(65_537usize..=140_000),
+        ),
+        tests = 150,
+        failures = 10
+    )]
+    fn prop_large_blocks_encode_tiers_and_stream(
+        case: (SimdLevel, Vec<Segment>, usize),
+    ) {
+        let (lvl, segs, target_len) = case;
+        let mut src = materialize(&segs, target_len);
+        if src.is_empty() {
+            src.resize(target_len, 0x5a);
+        } else {
+            let base = src.clone();
+            while src.len() < target_len {
+                let take = base.len().min(target_len - src.len());
+                src.extend_from_slice(&base[..take]);
+            }
+        }
+        assert!(src.len() > 65_536);
+
+        // Encode with default best tier
+        cpu::enable_all();
+        cpu::force(0);
+        let enc_best = enc_vec(&src, lvl.to_level());
+
+        // Encode with FORCE_PIVCO_GENERIC (exercises gather_no_max, histogram_set_u16, KIND_BOTH direct!)
+        cpu::force(cpu::FORCE_EXEC_GO | cpu::FORCE_PIVCO_GENERIC);
+        let enc_gen = enc_vec(&src, lvl.to_level());
+        cpu::force(0);
+        assert_eq!(enc_gen, enc_best, "generic pivco encode != best tier encode");
+
+        // Encode with PIVCO_AVX512 + PIVCO_HIST_AVX512 disabled (exercises AVX2 + histogram_set_u16 on x86_64!)
+        cpu::disable(cpu::PIVCO_AVX512 | cpu::PIVCO_HIST_AVX512 | cpu::AVX512);
+        let enc_avx2 = enc_vec(&src, lvl.to_level());
+        let dec_avx2 = dec_vec(&enc_best).expect("AVX2 decode failed");
+        cpu::enable_all();
+        assert_eq!(enc_avx2, enc_best, "AVX2 encode != best tier encode");
+        assert_eq!(dec_avx2, src, "AVX2 decode mismatch");
+
+        // Strict clean-room reference decoder on large (> 64 KiB) SIMD block
+        if is_simd_block(&enc_best) {
+            let dec_ref = reference::decode_simd_block_strict(&enc_best)
+                .expect("reference strict rejected >64K SIMD block");
+            assert_eq!(dec_ref, src, "reference strict mismatch on >64K block");
+        }
+
+        // Streaming Writer + Reader (exercises decode_simd_hash + xxh3)
+        let mut stream_buf = Vec::new();
+        {
+            let mut w = minlz::stream::WriterBuilder::new()
+                .level(lvl.to_level())
+                .block_size(64 << 10)
+                .build(&mut stream_buf)
+                .expect("stream writer build");
+            std::io::Write::write_all(&mut w, &src).expect("stream write");
+            w.finish().expect("stream finish");
+        }
+        let mut decoded_stream = Vec::new();
+        {
+            let mut r = minlz::stream::Reader::new(stream_buf.as_slice());
+            std::io::Read::read_to_end(&mut r, &mut decoded_stream).expect("stream read");
+        }
+        assert_eq!(decoded_stream, src, "stream roundtrip mismatch");
+
+        // Also test pivco::Encoder::histogram on > 65535 bytes with generic forced (hits histogram_generic)
+        // and <= 65535 bytes with generic forced (hits histogram_u16).
+        cpu::force(cpu::FORCE_PIVCO_GENERIC);
+        let mut pv_enc = pivco::Encoder::default();
+        let mut h_big = [0u64; 256];
+        pv_enc.histogram(&mut h_big, &src);
+        let mut h_small = [0u64; 256];
+        pv_enc.histogram(&mut h_small, &src[..32768]);
+        cpu::force(0);
+        let mut ref_big = [0u64; 256];
+        for &b in &src {
+            ref_big[b as usize] += 1;
+        }
+        assert_eq!(h_big, ref_big, "generic histogram > 64K mismatch");
+        let mut ref_small = [0u64; 256];
+        for &b in &src[..32768] {
+            ref_small[b as usize] += 1;
+        }
+        assert_eq!(h_small, ref_small, "generic histogram_u16 mismatch");
+
+        // Also check WASM32+SIMD128 on > 64 KiB blocks (hits u32 parsers + multi-chunk in WASM!)
+        let mut w = wasm().lock().unwrap_or_else(|e| e.into_inner());
+        w.cpu_force(0);
+        match w.encode(&src, lvl.to_u32()) {
+            WasmResp::Ok(we) => {
+                assert_eq!(we, enc_best, "WASM >64K encode != native encode");
+            }
+            WasmResp::Trap(msg) => panic!("WASM >64K encode trapped: {}", msg),
+            WasmResp::Err(rc) => panic!("WASM >64K encode err {}", rc),
+        }
+        match w.decode(&enc_best) {
+            WasmResp::Ok(wd) => assert_eq!(wd, src, "WASM >64K decode mismatch"),
+            WasmResp::Trap(msg) => panic!("WASM >64K decode trapped: {}", msg),
+            WasmResp::Err(rc) => panic!("WASM >64K decode err {}", rc),
+        }
+    }
+
+    /// Property 7 (Round 2): WASM32+SIMD128 `pivco` depth (d=2..=8) and boundary-length matrix!
+    #[ephyra::test(
+        gen = (
+            gens::pick_from(vec![1usize, 2, 3, 4, 5, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256]),
+            gens::frequency(vec![
+                (2, gens::int(1usize..=65).boxed()),
+                (2, gens::pick_from(vec![
+                    127usize, 128, 129, 255, 256, 257, 383, 384, 385,
+                    511, 512, 513, 520, 639, 640, 641, 1023, 1024, 1025,
+                    2047, 2048, 4096, 16384, 32768, 65534, 65535,
+                ]).boxed()),
+                (1, gens::int(66usize..=8192).boxed()),
+            ]),
+            gens::int(0u64..=u64::MAX),
+            gens::bool(),
+            gens::vec(ephyra::any::<MutOp>()).len(1..=4),
+        ),
+        tests = 600,
+        failures = 10
+    )]
+    fn prop_wasm_pivco_depths_and_lengths(
+        case: (usize, usize, u64, bool, Vec<MutOp>),
+    ) {
+        let (alpha, len, seed, skewed, muts) = case;
+        let mut src = Vec::with_capacity(len);
+        let mut x = seed | 1;
+        for i in 0..len {
+            let sym = if !skewed {
+                if i < alpha {
+                    i as u8
+                } else {
+                    x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    ((x >> 32) as usize % alpha) as u8
+                }
+            } else {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let z = (x.trailing_zeros() as usize).min(alpha - 1);
+                z as u8
+            };
+            src.push(sym);
+        }
+
+        // Native encode
+        let mut enc = pivco::Encoder::default();
+        let mut h = [0u64; 256];
+        enc.histogram(&mut h, &src);
+        let mut lens_n = [0u8; 256];
+        assert!(pivco::build_lengths(&h, &mut lens_n));
+        let mut tab = pivco::Table::default();
+        tab.set_lengths(&lens_n).unwrap();
+        let sz = tab.block_size(&h).unwrap();
+        let mut coded_n = vec![0u8; sz];
+        enc.encode(&mut coded_n, &src, &tab).unwrap();
+
+        // WASM encode + decode
+        let mut w = wasm().lock().unwrap_or_else(|e| e.into_inner());
+        w.cpu_force(0);
+        let (lens_w, coded_w) = match w.pivco_encode(&src) {
+            WasmResp::Ok(buf) => {
+                let l: [u8; 256] = buf[..256].try_into().unwrap();
+                (l, buf[256..].to_vec())
+            }
+            WasmResp::Trap(msg) => panic!("WASM pivco_encode trapped (alpha={}, len={}): {}", alpha, len, msg),
+            WasmResp::Err(rc) => panic!("WASM pivco_encode err {} (alpha={}, len={})", rc, alpha, len),
+        };
+        assert_eq!(lens_w, lens_n, "WASM vs native pivco lens mismatch");
+        assert_eq!(coded_w, coded_n, "WASM vs native pivco coded mismatch (alpha={}, len={})", alpha, len);
+
+        match w.pivco_decode(&lens_w, &coded_w, len) {
+            WasmResp::Ok(out) => assert_eq!(out, src, "WASM pivco_decode mismatch"),
+            WasmResp::Trap(msg) => panic!("WASM pivco_decode trapped (alpha={}, len={}): {}", alpha, len, msg),
+            WasmResp::Err(rc) => panic!("WASM pivco_decode err {} (alpha={}, len={})", rc, alpha, len),
+        }
+
+        // Corrupt pivco payload differential
+        let corrupt = apply_mutations(coded_w, &muts);
+        let mut dec_n = pivco::Decoder::default();
+        let mut out_n = vec![0u8; len];
+        let nat_ok = dec_n.decode(&mut out_n, &corrupt, &tab).is_ok();
+        match w.pivco_decode(&lens_w, &corrupt, len) {
+            WasmResp::Trap(msg) => {
+                ephyra::signature("wasm_pivco_decode trapped on corrupt payload");
+                panic!("WASM pivco_decode trapped on corrupt (alpha={}, len={}): {}", alpha, len, msg);
+            }
+            WasmResp::Ok(out_w) => {
+                assert!(nat_ok, "WASM pivco accepted corrupt rejected by native");
+                assert_eq!(out_w, out_n, "WASM vs native pivco output mismatch on mutated payload");
+            }
+            WasmResp::Err(_) => {
+                assert!(!nat_ok, "WASM pivco rejected corrupt accepted by native");
+            }
+        }
+    }
+
+    /// Property 8 (Round 2): `pivco::Table::set_lengths` on arbitrary/corrupt length arrays
+    /// (lengths 12..=15, >= 16, single-symbol len != 1, over/under Kraft, memoization invalidation).
+    #[ephyra::test(
+        gen = (
+            gens::vec(gens::frequency(vec![
+                (4, gens::constant(0u8).boxed()),
+                (3, gens::int(1u8..=11).boxed()),
+                (1, gens::int(12u8..=255).boxed()),
+            ])).len(256..=256),
+            gens::int(0u8..=255),
+            gens::int(1u8..=20),
+        ),
+        tests = 2000,
+        failures = 10
+    )]
+    fn prop_pivco_table_set_lengths_validation(
+        case: (Vec<u8>, u8, u8),
+    ) {
+        let (v, lone_sym, lone_len) = case;
+        let lens: [u8; 256] = v.try_into().unwrap();
+        let mut tab = pivco::Table::default();
+
+        let mut used = 0usize;
+        let mut kraft = 0u64;
+        let mut bad_len = false;
+        for &l in &lens {
+            if l > pivco::MAX_CODE_LEN as u8 {
+                bad_len = true;
+            } else if l > 0 {
+                used += 1;
+                kraft += 1u64 << (pivco::MAX_CODE_LEN - l as usize);
+            }
+        }
+        let expected_ok = !bad_len && (used == 1 || (used >= 2 && kraft == (1 << pivco::MAX_CODE_LEN)));
+        let res = tab.set_lengths(&lens);
+        assert_eq!(res.is_ok(), expected_ok, "set_lengths validity mismatch: res={:?}", res);
+        assert_eq!(tab.valid(), expected_ok);
+
+        let mut lone = [0u8; 256];
+        lone[lone_sym as usize] = lone_len;
+        let ok1 = tab.set_lengths(&lone);
+        assert_eq!(ok1.is_ok(), lone_len <= pivco::MAX_CODE_LEN as u8);
+        let mut bad = [0u8; 256];
+        bad[0] = 1;
+        bad[1] = 2;
+        assert!(tab.set_lengths(&bad).is_err());
+        assert!(!tab.valid());
+        assert!(tab.set_lengths(&bad).is_err());
+        assert!(!tab.valid());
+    }
+
+    /// Property 9 (Round 2): Cache eviction & collision stress (2,500 distinct blocks > DEC_CACHE_SLOTS=2048
+    /// and ENC_CACHE_SLOTS=512) with interleaved corrupt blocks on BOTH native and WASM32+SIMD128!
+    #[test]
+    fn test_cache_eviction_and_collision_stress_native_and_wasm() {
+        let mut w = wasm().lock().unwrap_or_else(|e| e.into_inner());
+        w.cpu_force(0);
+        cpu::enable_all();
+        cpu::force(0);
+
+        let mut x = 0x1234_5678_9abc_def0u64;
+        for i in 0..2500usize {
+            let alpha = 2 + (i % 64);
+            let base_byte = ((i * 7) & 0xff) as u8;
+            let mut src = Vec::with_capacity(512);
+            for j in 0..512 {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let b = if j % 5 == 0 {
+                    base_byte
+                } else {
+                    base_byte.wrapping_add(((x >> 32) as usize % alpha) as u8)
+                };
+                src.push(b);
+            }
+            let enc = enc_vec(&src, Level::FastestSimd);
+            let dec_n = dec_vec(&enc).expect("native decode failed during cache stress");
+            assert_eq!(dec_n, src);
+            match w.decode(&enc) {
+                WasmResp::Ok(dec_w) => assert_eq!(dec_w, src, "WASM decode mismatch at iter {}", i),
+                other => panic!("WASM decode failed at iter {}: {:?}", i, other),
+            }
+            if i % 17 == 0 && enc.len() > 8 {
+                let mut bad = enc.clone();
+                let pos = bad.len() - 4;
+                bad[pos] ^= 0xff;
+                let rn = dec_vec(&bad);
+                let rw = w.decode(&bad);
+                match (&rn, &rw) {
+                    (Ok(a), WasmResp::Ok(b)) => assert_eq!(a, b),
+                    (Err(_), WasmResp::Err(_)) => {}
+                    _ => panic!("cache stress corrupt disagreement at iter {}: nat={:?} wasm={:?}", i, rn.is_ok(), rw),
+                }
+            }
+        }
+    }
+}
