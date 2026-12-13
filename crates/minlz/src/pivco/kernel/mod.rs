@@ -397,6 +397,10 @@ impl Tier {
             #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
             // SAFETY: the guard checked the CPU features.
             Tier::Neon if cpu::has(cpu::NEON) => unsafe { neon::pack_neon(dst, ranks, d, base) },
+            Tier::Wasm => wasm_arm!(
+                wasm::pack(dst, ranks, d, base),
+                generic_pack::pack_generic(dst, ranks, d, base)
+            ),
             _ => generic_pack::pack_generic(dst, ranks, d, base),
         }
     }

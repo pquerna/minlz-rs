@@ -24,7 +24,8 @@
 use core::arch::wasm32::*;
 
 use super::generic_exec::{Kernels, exec_with};
-use super::Program;
+use super::generic_pack::nat_pack;
+use super::{Program, vert_split};
 
 /// `shuf0[m]`: R lanes index R, L lanes hold 0xFF minus their L index, bytes 8..15 popcount.
 /// `shuf1[m]`: the same for lanes 8..15 relative to the low byte's popcount, low half zero.
@@ -281,6 +282,73 @@ impl Kernels for Merge {
 
     fn nat_unpack(out: &mut [u8], src: &[u8], d: u8, lut: &[u8]) {
         super::generic_exec::Generic::nat_unpack(out, src, d, lut)
+    }
+}
+
+/// Packs the codes of a flat region; see [`Tier::pack`](super::Tier::pack). The vertical parts
+/// run 16 lanes at a time: the codes of a lane become the bytes of a 64-bit word, and each byte
+/// is the sum of the one to four code fields that cover it.
+pub(super) fn pack(dst: &mut [u8], ranks: &[u8], d: u8, base: u8) {
+    let n = ranks.len();
+    if n == 0 || !(2..=7).contains(&d) {
+        return super::generic_pack::pack_generic(dst, ranks, d, base);
+    }
+    let du = usize::from(d);
+    let dst = &mut dst[..(n * du).div_ceil(8)];
+    let (n512, n128) = vert_split(n, d);
+    if n512 > 0 {
+        vert_pack::<64>(dst, &ranks[..n512], d, base);
+    }
+    let (dst, ranks) = (&mut dst[n512 * du / 8..], &ranks[n512..]);
+    if n128 > 0 {
+        vert_pack::<16>(dst, &ranks[..n128], d, base);
+    }
+    nat_pack(&mut dst[n128 * du / 8..], &ranks[n128..], d, base);
+}
+
+/// Packs `ranks.len()`, a multiple of 8*LN, codes into LN-lane vertical blocks.
+fn vert_pack<const LN: usize>(dst: &mut [u8], ranks: &[u8], d: u8, base: u8) {
+    let du = usize::from(d);
+    let mask = u8x16_splat(((1u32 << d) - 1) as u8);
+    let bias = u8x16_splat(base);
+    // Which codes reach each of the d output bytes, and by how many bits: code s starts at bit
+    // s*d of the lane's word, so it lands in byte j shifted by s*d - 8j.
+    let mut plan = [[(0u8, 0i8); 8]; 8];
+    let mut plan_n = [0usize; 8];
+    for (j, (row, n)) in plan[..du].iter_mut().zip(&mut plan_n).enumerate() {
+        for s in 0..8 {
+            let sh = (s * du) as i32 - (8 * j) as i32;
+            if (-7..=7).contains(&sh) {
+                row[*n] = (s as u8, sh as i8);
+                *n += 1;
+            }
+        }
+    }
+    for (blk, src) in dst.chunks_exact_mut(LN * du).zip(ranks.chunks_exact(8 * LN)) {
+        let (bp, sp) = (blk.as_mut_ptr(), src.as_ptr());
+        for q in (0..LN).step_by(16) {
+            // The 8 codes of each lane, minus base and masked to d bits.
+            let mut codes = [i8x16_splat(0); 8];
+            for (s, c) in codes.iter_mut().enumerate() {
+                // SAFETY: src holds 8*LN ranks, and s*LN + q + 16 <= 8*LN.
+                let v = unsafe { ld16(sp.add(s * LN + q)) };
+                *c = v128_and(u8x16_sub(v, bias), mask);
+            }
+            for j in 0..du {
+                let mut acc = i8x16_splat(0);
+                for &(s, sh) in &plan[j][..plan_n[j]] {
+                    let c = codes[usize::from(s)];
+                    let v = if sh >= 0 {
+                        u8x16_shl(c, sh as u32)
+                    } else {
+                        u8x16_shr(c, (-sh) as u32)
+                    };
+                    acc = v128_or(acc, v);
+                }
+                // SAFETY: blk holds LN*d bytes, and j*LN + q + 16 <= LN*d.
+                unsafe { st16(bp.add(j * LN + q), acc) };
+            }
+        }
     }
 }
 
