@@ -446,14 +446,7 @@ impl Tier {
     /// [`ARENA_SLACK`]), `p.dst`, and `p.r2s.unwrap()`.
     #[inline]
     pub(super) unsafe fn exec_planned(self, p: &mut Program<'_>) -> Result<(), usize> {
-        match self {
-            #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
-            Tier::Wasm => {
-                // SAFETY: caller's (see # Safety).
-                unsafe { wasm::exec_planned(p) }
-            }
-            _ => self.exec(p),
-        }
+        self.exec(p)
     }
 
     /// Adds the byte counts of `src` to `h`. `scratch` must hold [`HIST_SCRATCH`] bytes if

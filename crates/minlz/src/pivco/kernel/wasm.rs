@@ -24,10 +24,7 @@
 use core::arch::wasm32::*;
 
 use super::generic_exec::{Kernels, exec_with};
-use super::{
-    FLAG_DST, KIND_BOTH, KIND_FLAT, KIND_LEAF_LEFT, OP_CC, OP_COPY, OP_CV, OP_NAT, OP_V128,
-    OP_V512, OP_VV, Program, R2S_LEN, Rec, load64, vert_split,
-};
+use super::{KIND_BOTH, KIND_FLAT, KIND_LEAF_LEFT, Program, R2S_LEN, Rec, load64, vert_split};
 
 /// `shuf0[m]`: R lanes index R, L lanes hold 0xFF minus their L index, bytes 8..15 popcount.
 /// `shuf1[m]`: the same for lanes 8..15 relative to the low byte's popcount, low half zero.
@@ -246,61 +243,184 @@ const fn nat_unpack_tabs() -> NatTabs {
 
 static NAT_TABS: NatTabsAligned = NatTabsAligned(nat_unpack_tabs());
 
-/// SIMD128 natural-layout unpacker: unpacks 16 `d`-bit codes per iteration via one `v128_load`,
-/// two `i8x16_swizzle` gathers, two `i16x8_mul` per-lane bit alignments, one byte-extract
-/// shuffle, and the zeroing `i8x16_swizzle` LUT cascade.
+/// Loads `len` (`0..=7`) little-endian bytes from `p` into a `u64` without a byte loop.
+#[inline(always)]
+unsafe fn load_le_upto7(mut p: *const u8, len: usize) -> u64 {
+    let mut w = 0u64;
+    let mut sh = 0u32;
+    // SAFETY: `p` has `len` readable bytes (0..=7).
+    unsafe {
+        if len & 4 != 0 {
+            w = u64::from(p.cast::<u32>().read_unaligned().to_le());
+            p = p.add(4);
+            sh = 32;
+        }
+        if len & 2 != 0 {
+            w |= u64::from(p.cast::<u16>().read_unaligned().to_le()) << sh;
+            p = p.add(2);
+            sh += 16;
+        }
+        if len & 1 != 0 {
+            w |= u64::from(*p) << sh;
+        }
+    }
+    w
+}
+
+/// Fast natural-layout unpacker for `< 16` symbols (and tails after SIMD): unpacks 8 symbols
+/// from one `u64` via constant-stride `w >>= du` (no per-symbol `k * d` multiply or `.fold()`).
+#[inline(always)]
+unsafe fn nat_unpack_tail(
+    mut op: *mut u8,
+    mut sp: *const u8,
+    src_len: usize,
+    mut n: usize,
+    du: usize,
+    lutp: *const u8,
+) {
+    let mask = (1usize << du) - 1;
+    let mut so = 0usize;
+    // SAFETY: `src_len >= (n * du).div_ceil(8)`, `op` has `n` writable bytes, `lutp` has `1 << du`.
+    unsafe {
+        if n >= 8 {
+            let mut x = if so + 8 <= src_len {
+                sp.cast::<u64>().read_unaligned().to_le()
+            } else {
+                load_le_upto7(sp, src_len - so)
+            };
+            *op = *lutp.add((x as usize) & mask);
+            x >>= du;
+            *op.add(1) = *lutp.add((x as usize) & mask);
+            x >>= du;
+            *op.add(2) = *lutp.add((x as usize) & mask);
+            x >>= du;
+            *op.add(3) = *lutp.add((x as usize) & mask);
+            x >>= du;
+            *op.add(4) = *lutp.add((x as usize) & mask);
+            x >>= du;
+            *op.add(5) = *lutp.add((x as usize) & mask);
+            x >>= du;
+            *op.add(6) = *lutp.add((x as usize) & mask);
+            x >>= du;
+            *op.add(7) = *lutp.add((x as usize) & mask);
+            op = op.add(8);
+            sp = sp.add(du);
+            so += du;
+            n -= 8;
+        }
+        if n > 0 {
+            let rem_b = src_len - so;
+            let mut x = if rem_b >= 8 {
+                sp.cast::<u64>().read_unaligned().to_le()
+            } else {
+                load_le_upto7(sp, rem_b)
+            };
+            while n > 0 {
+                *op = *lutp.add((x as usize) & mask);
+                x >>= du;
+                op = op.add(1);
+                n -= 1;
+            }
+        }
+    }
+}
+
+/// SIMD128 natural-layout unpacker: handles `< 16` symbols directly with zero SIMD setup,
+/// fast-paths `d == 4` as pure nibble interleave, and runs SIMD on EVERY 16-symbol group
+/// (using exact-length tail loads when `so + 2*d <= src.len() < so + 16`) with zero `[v128; 8]`
+/// stack array or dynamic LUT row loop.
 fn nat_unpack_wasm(out: &mut [u8], src: &[u8], d: u8, lut: &[u8]) {
     if !(2..=7).contains(&d) {
         return super::generic_exec::Generic::nat_unpack(out, src, d, lut);
     }
+    let n = out.len();
     let du = usize::from(d);
-    let rows = if du <= 4 { 1 } else { 1usize << (du - 4) };
-    let mut tabs = [i8x16_splat(0); 8];
-    // SAFETY: lut holds 2^d bytes inside R2S_LEN (which pads 64 bytes past rank 255).
+    let (op, sp, lutp) = (out.as_mut_ptr(), src.as_ptr(), lut.as_ptr());
+    // SAFETY: `lut` has `1 << du` bytes inside padded `R2S_LEN`, `src.len() >= (n * du).div_ceil(8)`.
     unsafe {
-        for (c, t) in tabs[..rows].iter_mut().enumerate() {
-            *t = ld16(lut.as_ptr().add(16 * c));
+        if n < 16 {
+            nat_unpack_tail(op, sp, src.len(), n, du, lutp);
+            return;
         }
-    }
-    // SAFETY: NAT_TABS has 8 entries, du is in 2..=7.
-    let (idx0, idx1, mul0, mul1) = unsafe {
-        (
-            ld16(NAT_TABS.0.idx[du][0].as_ptr()),
-            ld16(NAT_TABS.0.idx[du][1].as_ptr()),
-            ld16(NAT_TABS.0.mul[du][0].as_ptr()),
-            ld16(NAT_TABS.0.mul[du][1].as_ptr()),
-        )
-    };
-    let mask = u8x16_splat(((1u32 << du) - 1) as u8);
-    let s16 = u8x16_splat(16);
-    let (op, sp) = (out.as_mut_ptr(), src.as_ptr());
-    let (mut oo, mut so) = (0usize, 0usize);
-    let step = 2 * du;
-    // SAFETY: oo + 16 <= out.len() and so + 16 <= src.len() covers ld16 and st16.
-    unsafe {
-        while oo + 16 <= out.len() && so + 16 <= src.len() {
-            let raw = ld16(sp.add(so));
+        let (mut oo, mut so) = (0usize, 0usize);
+        if du == 4 {
+            let t0 = ld16(lutp);
+            let m0f = u8x16_splat(0x0f);
+            while oo + 16 <= n {
+                let raw = v128_load64_zero(sp.add(so).cast());
+                let lo = v128_and(raw, m0f);
+                let hi = u8x16_shr(raw, 4);
+                let code = i8x16_shuffle::<
+                    0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23,
+                >(lo, hi);
+                st16(op.add(oo), i8x16_swizzle(t0, code));
+                oo += 16;
+                so += 8;
+            }
+            if oo < n {
+                nat_unpack_tail(op.add(oo), sp.add(so), src.len() - so, n - oo, 4, lutp);
+            }
+            return;
+        }
+        let idx0 = ld16(NAT_TABS.0.idx[du][0].as_ptr());
+        let idx1 = ld16(NAT_TABS.0.idx[du][1].as_ptr());
+        let mul0 = ld16(NAT_TABS.0.mul[du][0].as_ptr());
+        let mul1 = ld16(NAT_TABS.0.mul[du][1].as_ptr());
+        let mask = u8x16_splat(((1u32 << du) - 1) as u8);
+        let t0 = ld16(lutp);
+        let step = 2 * du;
+        let slen = src.len();
+        while oo + 16 <= n {
+            let raw = if so + 16 <= slen {
+                ld16(sp.add(so))
+            } else if du == 2 {
+                v128_load32_zero(sp.add(so).cast())
+            } else if du == 3 {
+                let lo = sp.add(so).cast::<u32>().read_unaligned().to_le();
+                let hi = sp.add(so + 4).cast::<u16>().read_unaligned().to_le();
+                i64x2((u64::from(lo) | (u64::from(hi) << 32)) as i64, 0)
+            } else {
+                // du in 5..=7, so step in {10, 12, 14} >= 8 and so + step <= slen.
+                let lo = sp.add(so).cast::<u64>().read_unaligned().to_le();
+                let hi = sp.add(so + step - 8).cast::<u64>().read_unaligned().to_le()
+                    >> ((16 - step) * 8);
+                i64x2(lo as i64, hi as i64)
+            };
             let lo16 = i16x8_mul(i8x16_swizzle(raw, idx0), mul0);
             let hi16 = i16x8_mul(i8x16_swizzle(raw, idx1), mul1);
             let packed = i8x16_shuffle::<
                 1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31,
             >(lo16, hi16);
             let code = v128_and(packed, mask);
-            let mut sym = i8x16_swizzle(tabs[0], code);
-            if rows > 1 {
-                let mut c = code;
-                for t in &tabs[1..rows] {
+            let mut sym = i8x16_swizzle(t0, code);
+            if du > 4 {
+                let s16 = u8x16_splat(16);
+                let mut c = i8x16_sub(code, s16);
+                sym = v128_or(sym, i8x16_swizzle(ld16(lutp.add(16)), c));
+                if du >= 6 {
                     c = i8x16_sub(c, s16);
-                    sym = v128_or(sym, i8x16_swizzle(*t, c));
+                    sym = v128_or(sym, i8x16_swizzle(ld16(lutp.add(32)), c));
+                    c = i8x16_sub(c, s16);
+                    sym = v128_or(sym, i8x16_swizzle(ld16(lutp.add(48)), c));
+                    if du == 7 {
+                        c = i8x16_sub(c, s16);
+                        sym = v128_or(sym, i8x16_swizzle(ld16(lutp.add(64)), c));
+                        c = i8x16_sub(c, s16);
+                        sym = v128_or(sym, i8x16_swizzle(ld16(lutp.add(80)), c));
+                        c = i8x16_sub(c, s16);
+                        sym = v128_or(sym, i8x16_swizzle(ld16(lutp.add(96)), c));
+                        c = i8x16_sub(c, s16);
+                        sym = v128_or(sym, i8x16_swizzle(ld16(lutp.add(112)), c));
+                    }
                 }
             }
             st16(op.add(oo), sym);
             oo += 16;
             so += step;
         }
-    }
-    if oo < out.len() {
-        super::generic_exec::Generic::nat_unpack(&mut out[oo..], &src[so..], d, lut);
+        if oo < n {
+            nat_unpack_tail(op.add(oo), sp.add(so), slen - so, n - oo, du, lutp);
+        }
     }
 }
 
@@ -873,89 +993,6 @@ pub(in crate::pivco) unsafe fn decode_direct(
         return DE_MERGE;
     }
     0
-}
-
-/// Fast executor for programs already validated by `Planner`: skips per-op bounds/geometry
-/// re-checks while still verifying bitmap popcount against `op.kr`.
-///
-/// # Safety
-/// Every op in `p.ops` must be well-formed and in range of `p.input`, `p.arena` (with
-/// `ARENA_SLACK`), `p.dst`, and `p.r2s.unwrap()`.
-pub(super) unsafe fn exec_planned(p: &mut Program<'_>) -> Result<(), usize> {
-    let src = p.input;
-    let r2s = p.r2s.unwrap();
-    let arena_ptr = p.arena.as_mut_ptr();
-    let dst_ptr = p.dst.as_mut_ptr();
-    // SAFETY: caller guarantees every op's offsets and lengths are valid.
-    unsafe {
-        for (i, op) in p.ops.iter().enumerate() {
-            let ku = op.k as usize;
-            let out = op.out as usize;
-            let to_dst = op.flags & FLAG_DST != 0;
-            let o_ptr = if to_dst {
-                dst_ptr.add(out)
-            } else {
-                arena_ptr.add(out)
-            };
-            match op.kind {
-                OP_VV => {
-                    let b0 = op.bm as usize;
-                    let bm = src.get_unchecked(b0..b0 + ku.div_ceil(8));
-                    let nr = Merge::merge_vv(
-                        o_ptr,
-                        ku,
-                        bm,
-                        arena_ptr.add(op.l as usize),
-                        arena_ptr.add(op.r as usize),
-                    );
-                    if nr != op.kr as usize {
-                        return Err(i);
-                    }
-                }
-                OP_CV => {
-                    let b0 = op.bm as usize;
-                    let bm = src.get_unchecked(b0..b0 + ku.div_ceil(8));
-                    let nr = Merge::merge_cv(o_ptr, ku, bm, arena_ptr.add(op.r as usize), op.p);
-                    if nr != op.kr as usize {
-                        return Err(i);
-                    }
-                }
-                OP_CC => {
-                    let b0 = op.bm as usize;
-                    let bm = src.get_unchecked(b0..b0 + ku.div_ceil(8));
-                    let o_slice = core::slice::from_raw_parts_mut(o_ptr, ku);
-                    Merge::merge_cc(o_slice, bm, op.p, op.q);
-                }
-                OP_V512 | OP_V128 => {
-                    let du = usize::from(op.d);
-                    let b0 = op.bm as usize;
-                    let region = src.get_unchecked(b0..b0 + (ku * du) / 8);
-                    let p0 = usize::from(op.p);
-                    let lut = r2s.get_unchecked(p0..p0 + (1usize << du));
-                    let o_slice = core::slice::from_raw_parts_mut(o_ptr, ku);
-                    if op.kind == OP_V512 {
-                        vert_unpack::<64>(o_slice, region, op.d, lut);
-                    } else {
-                        vert_unpack::<16>(o_slice, region, op.d, lut);
-                    }
-                }
-                OP_NAT => {
-                    let du = usize::from(op.d);
-                    let b0 = op.bm as usize;
-                    let region = src.get_unchecked(b0..b0 + (ku * du).div_ceil(8));
-                    let p0 = usize::from(op.p);
-                    let lut = r2s.get_unchecked(p0..p0 + (1usize << du));
-                    let o_slice = core::slice::from_raw_parts_mut(o_ptr, ku);
-                    nat_unpack_wasm(o_slice, region, op.d, lut);
-                }
-                OP_COPY => {
-                    core::ptr::copy_nonoverlapping(src.as_ptr().add(op.bm as usize), o_ptr, ku);
-                }
-                _ => return Err(i),
-            }
-        }
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------
