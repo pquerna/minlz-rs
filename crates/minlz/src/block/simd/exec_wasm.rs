@@ -279,6 +279,39 @@ unsafe fn copy_overlap_bytes(dst: *mut u8, r: usize, ml: usize) {
     }
 }
 
+/// Plain-literal, non-escaped operation with `last_cur` already resolved for this op, so `rawp`,
+/// `rw`, `ot`, `nb`, `pos`, and `sw` are all dead during both 32-byte SIMD copies.
+#[inline(always)]
+unsafe fn step_plain_no_esc<const FLAT: bool>(
+    dst_base: *mut u8,
+    dp: &mut *mut u8,
+    litp: &mut *const u8,
+    last_cur: usize,
+    ml: usize,
+    ll: usize,
+) {
+    // SAFETY: caller checked c.readable() and keeps memory rules 1-4; ll <= MAX_LEN, ml <= MAX_LEN.
+    unsafe {
+        let cur_dp = *dp;
+        let cur_lp = *litp;
+        copy32(cur_dp, cur_lp);
+        let m_dp = cur_dp.add(ll);
+        *litp = cur_lp.add(ll);
+        let nd = m_dp.addr() - dst_base.addr();
+        if FLAT {
+            let r = last_cur.max(ml).min(nd);
+            copy32(m_dp, m_dp.sub(r));
+        } else {
+            let r = last_cur.min(nd);
+            copy32(m_dp, m_dp.sub(r));
+            if r < ml {
+                copy_overlap_fixup(m_dp, r);
+            }
+        }
+        *dp = m_dp.add(ml);
+    }
+}
+
 /// Runs one expanded operation using running `dp`/`litp`/`escp` pointers and register-resident
 /// `err` (no `&mut` escapes to `#[inline(never)]` helpers).
 /// When `NO_ESC` is true, the caller proved `ll <= MAX_LEN` and `ml_in <= MAX_LEN`, so the
@@ -419,39 +452,44 @@ unsafe fn exec_loop<const DELTA: bool, const FLAT: bool>(
             if !has_esc {
                 if !DELTA {
                     // Unroll all 8 plain-literal ops straight-line for both `exec_flat_wasm` and
-                    // `exec_wasm` so TurboFan drops the inner loop counter, inner `WasmStackGuard`
-                    // safepoint, and repeated `tw`/`lw`/`sw` shifts.
+                    // `exec_wasm`, decoding each pair's two offsets and advancing `pos` up front
+                    // so `rw`, `ot0/ot1`, `nb0/nb1`, and `pos` are dead during both 32B copies.
                     macro_rules! pair {
-                        ($s0:expr, $s1:expr) => {
-                            step_op::<DELTA, FLAT, true, true>(
+                        ($s0:expr, $s1:expr) => {{
+                            let mut rw_p =
+                                rawp.add(pos >> 3).cast::<u64>().read_unaligned() >> (pos & 7);
+                            let ot0 = *OFF_TAB_WASM.get_unchecked(((sw >> $s0) as u8) as usize);
+                            let ot1 = *OFF_TAB_WASM.get_unchecked(((sw >> $s1) as u8) as usize);
+                            let nb0 = ((ot0 >> 32) & 0xff) as usize;
+                            let nb1 = ((ot1 >> 32) & 0xff) as usize;
+                            let o0 = (ot0 >> 40) as usize + ((rw_p as u32 & ot0 as u32) as usize);
+                            rw_p >>= nb0;
+                            let o1 = (ot1 >> 40) as usize + ((rw_p as u32 & ot1 as u32) as usize);
+                            pos += nb0 + nb1;
+                            if o0 != 0 {
+                                last = o0;
+                            }
+                            let last0 = last;
+                            if o1 != 0 {
+                                last = o1;
+                            }
+                            step_plain_no_esc::<FLAT>(
                                 dst,
-                                rawp,
-                                &mut escp,
                                 &mut dp,
                                 &mut litp,
-                                &mut last,
-                                &mut pos,
-                                &mut rw,
-                                &mut err,
+                                last0,
                                 ((tw >> $s0) as u8 >> 2) as usize,
                                 ((lw >> $s0) as u8) as usize,
-                                ((sw >> $s0) as u8) as usize,
                             );
-                            step_op::<DELTA, FLAT, false, true>(
+                            step_plain_no_esc::<FLAT>(
                                 dst,
-                                rawp,
-                                &mut escp,
                                 &mut dp,
                                 &mut litp,
-                                &mut last,
-                                &mut pos,
-                                &mut rw,
-                                &mut err,
+                                last,
                                 ((tw >> $s1) as u8 >> 2) as usize,
                                 ((lw >> $s1) as u8) as usize,
-                                ((sw >> $s1) as u8) as usize,
                             );
-                        };
+                        }};
                     }
                     pair!(0, 8);
                     pair!(16, 24);

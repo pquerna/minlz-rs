@@ -546,11 +546,22 @@ impl EncWalk<'_> {
                     dp = dp.add(8);
                     rem -= 8;
                 }
-                while rem > 0 {
+                if rem >= 4 {
+                    dp.cast::<u32>()
+                        .write_unaligned(sp.cast::<u32>().read_unaligned());
+                    sp = sp.add(4);
+                    dp = dp.add(4);
+                    rem -= 4;
+                }
+                if rem >= 2 {
+                    dp.cast::<u16>()
+                        .write_unaligned(sp.cast::<u16>().read_unaligned());
+                    sp = sp.add(2);
+                    dp = dp.add(2);
+                    rem -= 2;
+                }
+                if rem != 0 {
                     *dp = *sp;
-                    sp = sp.add(1);
-                    dp = dp.add(1);
-                    rem -= 1;
                 }
             }
         }

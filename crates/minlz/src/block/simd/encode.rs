@@ -1289,14 +1289,22 @@ fn lit_bits(h: &[u64; 256], n: usize, table_bits: usize) -> usize {
 /// 1/256 bits, as lit_bits computes it, is at most 2.38n above 256 times the entropy.
 fn entropy_bits(h: &[u64], n: usize) -> usize {
     let mut e = (n * log2_u32(n as u32)) as isize - (5 * n).div_ceil(2) as isize;
-    for &f in h {
-        if f > 1 {
-            let l = if f <= u32::MAX as u64 {
-                log2_u32(f as u32)
-            } else {
-                log2(f)
-            };
-            e -= (f as usize * l) as isize;
+    if n <= u32::MAX as usize {
+        for &f in h {
+            if f > 1 {
+                e -= (f as usize * log2_u32(f as u32)) as isize;
+            }
+        }
+    } else {
+        for &f in h {
+            if f > 1 {
+                let l = if f <= u32::MAX as u64 {
+                    log2_u32(f as u32)
+                } else {
+                    log2(f)
+                };
+                e -= (f as usize * l) as isize;
+            }
         }
     }
     (e.max(0) >> 8) as usize
@@ -1693,13 +1701,92 @@ impl Table {
 
 fn pack_nibbles(b: &mut [u8], l: &[u8]) -> usize {
     let pairs = l.len() >> 1;
-    for i in 0..pairs {
+    let mut i = 0usize;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        use core::arch::wasm32::{i8x16_shuffle, i16x8_shl, v128_load, v128_or, v128_store64_lane};
+        let (bp, lp) = (b.as_mut_ptr(), l.as_ptr());
+        // SAFETY: `i + 8 <= pairs` implies `2 * i + 16 <= l.len()` and `i + 8 <= b.len()`.
+        unsafe {
+            while i + 8 <= pairs {
+                let v = v128_load(lp.add(2 * i).cast());
+                let lo = i8x16_shuffle::<0, 2, 4, 6, 8, 10, 12, 14, 0, 0, 0, 0, 0, 0, 0, 0>(v, v);
+                let hi = i8x16_shuffle::<1, 3, 5, 7, 9, 11, 13, 15, 0, 0, 0, 0, 0, 0, 0, 0>(v, v);
+                v128_store64_lane::<0>(v128_or(lo, i16x8_shl(hi, 4)), bp.add(i).cast());
+                i += 8;
+            }
+        }
+    }
+    while i < pairs {
         b[i] = l[2 * i] | (l[2 * i + 1] << 4);
+        i += 1;
     }
     if l.len() & 1 != 0 {
         b[pairs] = l[l.len() - 1];
     }
     pairs + (l.len() & 1)
+}
+
+/// Exact closed-form limited code lengths for 4 weights with limit 3 (identical to
+/// `limited_lens(w, &[3; 4], out)`), avoiding two calls into `limited_lens` per `TOK` table.
+fn flag_lens_4(w: &[u64; 4], out: &mut [u8; 4]) -> u8 {
+    *out = [0; 4];
+    let mut sym = [0u8; 4];
+    let mut ws = [0u64; 4];
+    let mut n = 0usize;
+    for i in 0..4 {
+        if w[i] > 0 {
+            sym[n] = i as u8;
+            ws[n] = w[i];
+            n += 1;
+        }
+    }
+    if n < 2 {
+        for i in 0..4 {
+            if w[i] > 0 || n < 2 {
+                if w[i] == 0 {
+                    n += 1;
+                }
+                out[i] = 1;
+            }
+        }
+        return 1;
+    }
+    if n == 2 {
+        out[sym[0] as usize] = 1;
+        out[sym[1] as usize] = 1;
+        return 1;
+    }
+    for i in 1..n {
+        let (sc, wc) = (sym[i], ws[i]);
+        let mut j = i;
+        while j > 0 && ws[j - 1] > wc {
+            sym[j] = sym[j - 1];
+            ws[j] = ws[j - 1];
+            j -= 1;
+        }
+        sym[j] = sc;
+        ws[j] = wc;
+    }
+    if n == 3 {
+        out[sym[0] as usize] = 2;
+        out[sym[1] as usize] = 2;
+        out[sym[2] as usize] = 1;
+        return 2;
+    }
+    if ws[0] + ws[1] < ws[3] {
+        out[sym[0] as usize] = 3;
+        out[sym[1] as usize] = 3;
+        out[sym[2] as usize] = 2;
+        out[sym[3] as usize] = 1;
+        3
+    } else {
+        out[sym[0] as usize] = 2;
+        out[sym[1] as usize] = 2;
+        out[sym[2] as usize] = 2;
+        out[sym[3] as usize] = 2;
+        2
+    }
 }
 
 /// Sets cl to the token class lengths of h (SPEC_SIMD.md A.4), and lens to the code lengths. It
@@ -1722,11 +1809,10 @@ fn tok_class_lens(h: &[u64; 256], cl: &mut [u8; 24], lens: &mut [u8; 256]) -> us
     }
     // Flag codes for match length codes 0-31 and 32-33.
     let mut f = [[0u8; 4]; 2];
-    let mut max_f = [0u8; 2];
-    for i in 0..2 {
-        limited_lens(&fw[i], &[3; 4], &mut f[i]);
-        max_f[i] = f[i][0].max(f[i][1]).max(f[i][2]).max(f[i][3]);
-    }
+    let max_f = [
+        flag_lens_4(&fw[0], &mut f[0]),
+        flag_lens_4(&fw[1], &mut f[1]),
+    ];
     let mut lim = [MAX; GROUPS];
     for ml in 0..34 {
         let c = grp.class[ml] as usize;
@@ -1760,9 +1846,8 @@ fn tok_class_lens(h: &[u64; 256], cl: &mut [u8; 24], lens: &mut [u8; 256]) -> us
             let fi = &f[ml >> 5];
             let dst = &mut lens[ml << 2..(ml << 2) + 4];
             for j in 0..4 {
-                if fi[j] != 0 {
-                    dst[j] = base_len + fi[j];
-                }
+                let fj = fi[j];
+                dst[j] = (base_len + fj) & ((fj + 15) >> 4).wrapping_neg();
             }
         }
     }
