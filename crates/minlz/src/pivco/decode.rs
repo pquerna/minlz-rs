@@ -97,6 +97,32 @@ impl Decoder {
             return Err(Error::InvalidTable);
         }
         self.setup();
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+        if self.tier == Tier::Wasm {
+            let off = self
+                .arena
+                .as_ptr()
+                .align_offset(SCRATCH_ALIGN)
+                .min(SCRATCH_ALIGN);
+            #[cfg(any(test, fuzzing))]
+            RAN.set(Some(self.tier));
+            // SAFETY: `t.valid()` holds, `1 <= n <= MAX_BLOCK_SIZE`, and `arena[off..off+ARENA_SIZE]`
+            // holds `2 * MAX_BLOCK_SIZE + ARENA_SLACK`.
+            let err = unsafe {
+                super::kernel::wasm::decode_direct(
+                    dst,
+                    src,
+                    &mut self.arena[off..off + ARENA_SIZE],
+                    &t.sched,
+                    &t.r2s,
+                )
+            };
+            return if err == 0 {
+                Ok(())
+            } else {
+                Err(plan_err(err))
+            };
+        }
         let mut pl = Planner {
             t,
             input: src,
@@ -137,6 +163,10 @@ const PE_SPLIT: u8 = 2;
 const PE_PADDING: u8 = 3;
 const PE_SINGLE: u8 = 4;
 const PE_GEOMETRY: u8 = 5;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+const PE_MERGE: u8 = 6;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+const PE_TRAILING: u8 = 7;
 
 #[cold]
 fn plan_err(code: u8) -> Error {
@@ -145,6 +175,10 @@ fn plan_err(code: u8) -> Error {
         PE_SPLIT => ERR_SPLIT,
         PE_PADDING => ERR_PADDING,
         PE_SINGLE => ERR_SINGLE,
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+        PE_MERGE => ERR_MERGE,
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+        PE_TRAILING => ERR_TRAILING,
         _ => ERR_GEOMETRY,
     }
 }
