@@ -301,7 +301,30 @@ fn histogram_set_u16<const M: usize>(hist: &mut [u64; 256], src: &[u8], syms: us
         }
         return;
     }
-    let mut c = [[0u16; M]; 4];
+    let mut c_uninit = core::mem::MaybeUninit::<[[u16; M]; 4]>::uninit();
+    // SAFETY: on wasm32+simd128 we zero `0..((syms + 7) & !7).min(M)` of all 4 banks via SIMD
+    // stores (avoiding C++ `wasm_memory_fill` on 2 KB stack arrays); on other targets we zero
+    // the full array. Every byte in `src` is `< syms` (masked by `M - 1` when `M < 256`).
+    let c: &mut [[u16; M]; 4] = unsafe {
+        let base = c_uninit.as_mut_ptr().cast::<u16>();
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+        {
+            use core::arch::wasm32::{i16x8_splat, v128_store};
+            let z = i16x8_splat(0);
+            let zlen = ((syms + 7) & !7).min(M);
+            for bank in 0..4 {
+                let bp = base.add(bank * M);
+                let mut i = 0;
+                while i < zlen {
+                    v128_store(bp.add(i).cast(), z);
+                    i += 8;
+                }
+            }
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
+        core::ptr::write_bytes(base, 0, 4 * M);
+        c_uninit.assume_init_mut()
+    };
     let mask = M - 1;
     let (chunks, rest) = src.as_chunks::<16>();
     for s in chunks {
@@ -439,6 +462,37 @@ impl EncWalk<'_> {
             }
         }
         let nb = n.div_ceil(8);
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+        {
+            use core::arch::wasm32::{v128_load, v128_store};
+            assert!(self.pos + nb <= self.out.len() && depth * BS + nb <= self.stage.len());
+            // SAFETY: bounds checked above; stage and out do not overlap.
+            unsafe {
+                let mut sp = self.stage.as_ptr().add(depth * BS);
+                let mut dp = self.out.as_mut_ptr().add(self.pos);
+                let end16 = dp.add(nb & !15);
+                while dp < end16 {
+                    v128_store(dp.cast(), v128_load(sp.cast()));
+                    sp = sp.add(16);
+                    dp = dp.add(16);
+                }
+                let mut rem = nb & 15;
+                if rem >= 8 {
+                    dp.cast::<u64>()
+                        .write_unaligned(sp.cast::<u64>().read_unaligned());
+                    sp = sp.add(8);
+                    dp = dp.add(8);
+                    rem -= 8;
+                }
+                while rem > 0 {
+                    *dp = *sp;
+                    sp = sp.add(1);
+                    dp = dp.add(1);
+                    rem -= 1;
+                }
+            }
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
         self.out[self.pos..self.pos + nb].copy_from_slice(&self.stage[depth * BS..][..nb]);
         self.pos += nb;
     }

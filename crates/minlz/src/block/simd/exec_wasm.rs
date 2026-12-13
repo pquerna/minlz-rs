@@ -27,14 +27,6 @@ unsafe fn ld16(p: *const u8) -> v128 {
     unsafe { v128_load(p.cast()) }
 }
 
-/// The sum of the 16 bytes of `v` accumulated into four 32-bit lanes via pairwise widening.
-#[inline(always)]
-fn sum16(v: v128, acc: v128) -> v128 {
-    // Each pairwise byte sum is at most 510 (< 32768), so signed i16x8 pairwise add is exact.
-    let pairs = u16x8_extadd_pairwise_u8x16(v);
-    i32x4_add(acc, i32x4_extadd_pairwise_i16x8(pairs))
-}
-
 #[inline(always)]
 fn hsum(v: v128) -> usize {
     (i32x4_extract_lane::<0>(v)
@@ -54,18 +46,21 @@ pub(crate) fn tok_stats(b: &[u8]) -> (usize, usize, usize, usize, usize, bool) {
     let p = b.as_ptr();
     let mut i = 0;
     // SAFETY: 16 tokens are read while i + 16 <= n.
+    // Over <= 2048 bytes (128 iters), max u16 lane sum is 128 * 2 * 63 = 16,128 < 32,768.
     unsafe {
         while i < n {
-            let v = ld16(p.add(i));
-            // Shifting a bit to lane bit 7 makes i8x16_bitmask count it. i16x8_shl moves the same
-            // bit into bit 7 of both even and odd bytes without needing the byte-shift mask.
-            lit += i8x16_bitmask(i16x8_shl(v, 6)).count_ones() as usize;
-            rep += i8x16_bitmask(i16x8_shl(v, 7)).count_ones() as usize;
-            // Tokens 132..135 have bits 7 and 2 set.
-            esc += i8x16_bitmask(v128_and(i16x8_shl(v, 5), v)).count_ones() as usize;
-            bad_v = v128_or(bad_v, u8x16_gt(v, max135));
-            out = sum16(u8x16_shr(v, 2), out);
-            i += 16;
+            let chunk_end = (i + 2048).min(n);
+            let mut acc16 = i16x8_splat(0);
+            while i < chunk_end {
+                let v = ld16(p.add(i));
+                lit += i8x16_bitmask(i16x8_shl(v, 6)).count_ones() as usize;
+                rep += i8x16_bitmask(i16x8_shl(v, 7)).count_ones() as usize;
+                esc += i8x16_bitmask(v128_and(i16x8_shl(v, 5), v)).count_ones() as usize;
+                bad_v = v128_or(bad_v, u8x16_gt(v, max135));
+                acc16 = i16x8_add(acc16, u16x8_extadd_pairwise_u8x16(u8x16_shr(v, 2)));
+                i += 16;
+            }
+            out = i32x4_add(out, i32x4_extadd_pairwise_i16x8(acc16));
         }
     }
     (hsum(out), lit, rep, esc, n, !v128_any_true(bad_v))
@@ -81,13 +76,19 @@ pub(crate) fn ll_stats(b: &[u8]) -> (usize, usize, usize, bool) {
     let (one, max_m1, v33) = (u8x16_splat(1), u8x16_splat(32), u8x16_splat(33));
     let mut i = 0;
     // SAFETY: 16 lengths are read while i + 16 <= n.
+    // Over <= 1024 bytes (64 iters), max u16 lane sum is 64 * 2 * 255 = 32,640 < 32,768.
     unsafe {
         while i < n {
-            let v = ld16(p.add(i));
-            sum = sum16(v, sum);
-            esc += i8x16_bitmask(i8x16_eq(v, v33)).count_ones() as usize;
-            bad_v = v128_or(bad_v, u8x16_gt(i8x16_sub(v, one), max_m1));
-            i += 16;
+            let chunk_end = (i + 1024).min(n);
+            let mut acc16 = i16x8_splat(0);
+            while i < chunk_end {
+                let v = ld16(p.add(i));
+                acc16 = i16x8_add(acc16, u16x8_extadd_pairwise_u8x16(v));
+                esc += i8x16_bitmask(i8x16_eq(v, v33)).count_ones() as usize;
+                bad_v = v128_or(bad_v, u8x16_gt(i8x16_sub(v, one), max_m1));
+                i += 16;
+            }
+            sum = i32x4_add(sum, i32x4_extadd_pairwise_i16x8(acc16));
         }
     }
     (hsum(sum), esc, n, !v128_any_true(bad_v))
@@ -103,13 +104,21 @@ pub(crate) fn off_stats(b: &[u8]) -> (usize, usize, bool) {
     let (one, max_m1) = (u8x16_splat(1), u8x16_splat(174));
     let mut i = 0;
     // SAFETY: 16 symbols are read while i + 16 <= n.
+    // Over <= 4096 bytes (256 iters), max u16 lane sum is 256 * 2 * 30 = 15,360 < 32,768.
     unsafe {
         while i < n {
-            let v = ld16(p.add(i));
-            // The raw bits of symbol s are max(s >> 3 - 1, 0).
-            bits = sum16(u8x16_sub_sat(u8x16_shr(v, 3), one), bits);
-            bad_v = v128_or(bad_v, u8x16_gt(i8x16_sub(v, one), max_m1));
-            i += 16;
+            let chunk_end = (i + 4096).min(n);
+            let mut acc16 = i16x8_splat(0);
+            while i < chunk_end {
+                let v = ld16(p.add(i));
+                acc16 = i16x8_add(
+                    acc16,
+                    u16x8_extadd_pairwise_u8x16(u8x16_sub_sat(u8x16_shr(v, 3), one)),
+                );
+                bad_v = v128_or(bad_v, u8x16_gt(i8x16_sub(v, one), max_m1));
+                i += 16;
+            }
+            bits = i32x4_add(bits, i32x4_extadd_pairwise_i16x8(acc16));
         }
     }
     (hsum(bits), n, !v128_any_true(bad_v))
@@ -511,6 +520,7 @@ unsafe fn exec_loop<const DELTA: bool, const FLAT: bool>(
 }
 
 /// Runs the first `n` operations of a chunk (non-flat, plain literals).
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn exec_wasm(
     dst: *mut u8,
@@ -528,6 +538,7 @@ pub(super) unsafe fn exec_wasm(
 }
 
 /// Runs the first `n` operations of a chunk (non-flat, delta literals).
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn exec_delta_wasm(
     dst: *mut u8,

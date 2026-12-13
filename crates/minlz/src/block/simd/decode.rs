@@ -182,6 +182,8 @@ pub(crate) fn decode_simd_hash(dst: &mut [u8], block: &[u8], hash: bool) -> Resu
 }
 
 impl Decoder {
+    #[cold]
+    #[inline(never)]
     pub(super) fn new() -> Self {
         let buf = |n| vec![0u8; n].into_boxed_slice();
         Decoder {

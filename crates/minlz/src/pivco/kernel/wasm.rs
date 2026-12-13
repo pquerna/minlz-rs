@@ -497,14 +497,34 @@ fn tail_bits(bm: &[u8], t: usize) -> u16 {
     m & ((1u16 << t) - 1)
 }
 
-/// Stores the `n` (1..=16) low bytes of `v` at `p`, writing nothing past them.
-#[inline(always)]
+/// Stores the `n` (1..=15) low bytes of `v` at `p`, writing nothing past them.
+/// Uses overlapping fixed-width stores (`1..=3`, `4..=7`, `8..=15`) with at most 2 branches
+/// instead of `copy_nonoverlapping` (which emits a C++ `wasm_memory_copy` call) or a 4-branch
+/// `8/4/2/1` cascade.
+#[inline(never)]
 unsafe fn store_exact(p: *mut u8, n: usize, v: v128) {
-    let mut b = [0u8; 16];
-    // SAFETY: the caller guarantees 16 writable bytes at p; b is 16 bytes, and n <= 16.
+    debug_assert!((1..=15).contains(&n));
+    // SAFETY: the caller guarantees `n` writable bytes at `p`.
     unsafe {
-        v128_store(b.as_mut_ptr().cast(), v);
-        core::ptr::copy_nonoverlapping(b.as_ptr(), p, n);
+        let lo = i64x2_extract_lane::<0>(v) as u64;
+        if n >= 8 {
+            p.cast::<u64>().write_unaligned(lo.to_le());
+            if n > 8 {
+                let hi = i64x2_extract_lane::<1>(v) as u64;
+                let sh = (n - 8) * 8;
+                let tail = (lo >> sh) | (hi << (64 - sh));
+                p.add(n - 8).cast::<u64>().write_unaligned(tail.to_le());
+            }
+        } else if n >= 4 {
+            p.cast::<u32>().write_unaligned((lo as u32).to_le());
+            let tail = (lo >> ((n - 4) * 8)) as u32;
+            p.add(n - 4).cast::<u32>().write_unaligned(tail.to_le());
+        } else {
+            *p = lo as u8;
+            let mid = n >> 1;
+            *p.add(mid) = (lo >> (mid * 8)) as u8;
+            *p.add(n - 1) = (lo >> ((n - 1) * 8)) as u8;
+        }
     }
 }
 
@@ -845,10 +865,11 @@ impl DirectDec<'_> {
                     op = op.add(n128);
                 }
                 if nnat != 0 {
-                    let nb = (nnat * du).div_ceil(8);
+                    // Pass full remaining `self.input[bm..]` so `nat_unpack_wasm` uses single
+                    // unaligned 16B/8B loads without exact-tail byte assembly on ~99.5% of calls.
                     nat_unpack_wasm(
                         core::slice::from_raw_parts_mut(op, nnat),
-                        self.input.get_unchecked(bm..bm + nb),
+                        self.input.get_unchecked(bm..),
                         d,
                         lut,
                     );

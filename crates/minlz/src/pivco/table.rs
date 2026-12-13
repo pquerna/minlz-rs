@@ -185,24 +185,48 @@ impl Table {
         // symbol count of each node. Counts sum to at most MAX_BLOCK_SIZE (65535), so u32
         // halves the stack zeroing and uses native 32-bit ops on wasm32.
         let nr = usize::from(self.nranks);
-        let mut cum = [MaybeUninit::<u32>::uninit(); 257];
-        // SAFETY: cum[..nr + 1] is zeroed before any read/update; nr <= 256.
+        let mut cum = [MaybeUninit::<u32>::uninit(); 260];
+        // SAFETY: cum[..nr + 1] is zeroed before any read/update; nr <= 256 so (nr + 4) <= 260.
         let c: &mut [u32] = unsafe {
             let p = cum.as_mut_ptr().cast::<u32>();
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+            {
+                use core::arch::wasm32::{i32x4_splat, v128_store};
+                let z = i32x4_splat(0);
+                let mut i = 0;
+                while i <= nr {
+                    v128_store(p.add(i).cast(), z);
+                    i += 4;
+                }
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
             core::ptr::write_bytes(p, 0, nr + 1);
             core::slice::from_raw_parts_mut(p, nr + 1)
         };
-        let (lens, s2r) = (&self.lens[..h.len()], &self.s2r[..h.len()]);
-        for (s, &f) in h.iter().enumerate() {
-            if f != 0 {
-                if lens[s] == 0 {
-                    return None;
+        let n_h = h.len();
+        debug_assert!(n_h <= 256);
+        // SAFETY: n_h <= 256 == self.lens.len() == self.s2r.len(); whenever lens[s] != 0 in a
+        // valid Table, s2r[s] < nr so s2r[s] + 1 <= nr < c.len().
+        unsafe {
+            let lp = self.lens.as_ptr();
+            let sp = self.s2r.as_ptr();
+            let cp = c.as_mut_ptr();
+            let hp = h.as_ptr();
+            for s in 0..n_h {
+                let f = *hp.add(s);
+                if f != 0 {
+                    if *lp.add(s) == 0 {
+                        return None;
+                    }
+                    let slot = cp.add(usize::from(*sp.add(s)) + 1);
+                    *slot += f as u32;
                 }
-                c[usize::from(s2r[s]) + 1] += f as u32;
             }
-        }
-        for r in 1..c.len() {
-            c[r] += c[r - 1];
+            let mut acc = 0u32;
+            for r in 1..=nr {
+                acc += *cp.add(r);
+                *cp.add(r) = acc;
+            }
         }
         Some(self.node_size(c, 0, 0, nr))
     }
@@ -439,7 +463,22 @@ impl Table {
         let items: &[u8] = unsafe { core::slice::from_raw_parts(ip, n) };
 
         if build_s2r {
-            self.s2r = [0xFF; 256];
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+            {
+                use core::arch::wasm32::{i8x16_splat, v128_store};
+                let ff = i8x16_splat(-1);
+                let p = self.s2r.as_mut_ptr();
+                // SAFETY: s2r has 256 bytes = 16 * 16 bytes.
+                unsafe {
+                    for i in 0..16 {
+                        v128_store(p.add(16 * i).cast(), ff);
+                    }
+                }
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
+            {
+                self.s2r = [0xFF; 256];
+            }
         }
 
         // Each length splits into chunks by the set bits of its count, largest first,
