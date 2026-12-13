@@ -139,15 +139,16 @@ impl Table {
             return None;
         }
         // Every record codes a range of ranks, so prefix sums of the rank counts give the
-        // symbol count of each node.
-        let mut cum = [0u64; 257];
+        // symbol count of each node. Counts sum to at most MAX_BLOCK_SIZE (65535), so u32
+        // halves the stack zeroing and uses native 32-bit ops on wasm32.
+        let mut cum = [0u32; 257];
         let (lens, s2r) = (&self.lens[..h.len()], &self.s2r[..h.len()]);
         for (s, &f) in h.iter().enumerate() {
             if f != 0 {
                 if lens[s] == 0 {
                     return None;
                 }
-                cum[usize::from(s2r[s]) + 1] += f;
+                cum[usize::from(s2r[s]) + 1] += f as u32;
             }
         }
         let c = &mut cum[..usize::from(self.nranks) + 1];
@@ -159,7 +160,7 @@ impl Table {
 
     /// Returns the size of the regions the encoder walk writes for record rec, which codes
     /// the ranks lo..hi-1.
-    fn node_size(&self, cum: &[u64; 257], rec: usize, lo: usize, hi: usize) -> usize {
+    fn node_size(&self, cum: &[u32; 257], rec: usize, lo: usize, hi: usize) -> usize {
         let n = (cum[hi] - cum[lo]) as usize;
         if n == 0 {
             return 0;

@@ -80,6 +80,10 @@ impl Encoder {
             return;
         }
         self.setup();
+        if !self.tier.hist_uses_scratch() && src.len() <= u16::MAX as usize {
+            histogram_u16(hist, src);
+            return;
+        }
         if self.hscratch.is_empty() && self.tier.hist_uses_scratch() {
             self.hscratch = vec![0; HIST_SCRATCH];
         }
@@ -130,6 +134,42 @@ impl Encoder {
         w.node(0, &mut ranks[..n], tmp, 0);
         assert!(w.pos == w.out.len(), "pivco: dst is not the block size");
         Ok(())
+    }
+}
+
+/// 4-way `u16` histogram merged directly into `hist` for inputs up to `u16::MAX` bytes
+/// (every pivco block): halves stack zeroing (2 KB vs 5 KB) and removes the intermediate
+/// `[u32; 256]` copy/merge pass.
+fn histogram_u16(hist: &mut [u64; 256], src: &[u8]) {
+    let mut c = [[0u16; 256]; 4];
+    let (chunks, rest) = src.as_chunks::<16>();
+    for s in chunks {
+        c[0][usize::from(s[0])] += 1;
+        c[1][usize::from(s[1])] += 1;
+        c[2][usize::from(s[2])] += 1;
+        c[3][usize::from(s[3])] += 1;
+        c[0][usize::from(s[4])] += 1;
+        c[1][usize::from(s[5])] += 1;
+        c[2][usize::from(s[6])] += 1;
+        c[3][usize::from(s[7])] += 1;
+        c[0][usize::from(s[8])] += 1;
+        c[1][usize::from(s[9])] += 1;
+        c[2][usize::from(s[10])] += 1;
+        c[3][usize::from(s[11])] += 1;
+        c[0][usize::from(s[12])] += 1;
+        c[1][usize::from(s[13])] += 1;
+        c[2][usize::from(s[14])] += 1;
+        c[3][usize::from(s[15])] += 1;
+    }
+    for &b in rest {
+        c[0][usize::from(b)] += 1;
+    }
+    for (i, h) in hist.iter_mut().enumerate() {
+        let sum = u32::from(c[0][i])
+            + u32::from(c[1][i])
+            + u32::from(c[2][i])
+            + u32::from(c[3][i]);
+        *h = h.wrapping_add(u64::from(sum));
     }
 }
 

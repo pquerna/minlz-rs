@@ -127,9 +127,9 @@ impl Default for Table {
 /// What put codes with.
 pub(super) struct Coder {
     pv: pivco::Encoder,
-    cur: Box<[Table; LITS + 1]>,
+    cur: [Box<Table>; LITS + 1],
     have: [bool; LITS + 1],
-    tmp: Box<[Table; 2]>,
+    tmp: [Box<Table>; 2],
     pub(super) hist: Box<[u64; 256]>,
     sample: Box<[u8; 4096]>,
 }
@@ -179,9 +179,9 @@ impl Scratch {
             split: LitSplit::default(),
             c: Coder {
                 pv: pivco::Encoder::default(),
-                cur: zeroed(),
+                cur: core::array::from_fn(|_| Box::new(Table::default())),
                 have: [false; LITS + 1],
-                tmp: zeroed(),
+                tmp: core::array::from_fn(|_| Box::new(Table::default())),
                 hist: zeroed(),
                 sample: zeroed(),
             },
@@ -1304,19 +1304,30 @@ impl Coder {
         }
         let room = out.room();
         if let Some(pick) = best {
-            let t = match pick {
-                Pick::Cur => &mut self.cur[k],
-                Pick::Tmp(i) => &mut self.tmp[i],
-            };
             let (mut mode, mut n) = (CURRENT, 0);
-            if let Pick::Tmp(_) = pick {
-                (mode, n) = (t.mode, t.n);
-                // Tables are only built when used.
-                t.t.set_lengths(&t.lens).expect("invalid table");
+            let mut reuse_cur = false;
+            if let Pick::Tmp(i) = pick {
+                (mode, n) = (self.tmp[i].mode, self.tmp[i].n);
+                // Tables are only built when used. Reuse the previous block's built table for
+                // stream k if its lengths match (tmp[i] is shared across streams so its own
+                // table usually belongs to a different stream).
+                if self.cur[k].t.valid() && *self.cur[k].t.lens() == self.tmp[i].lens {
+                    reuse_cur = true;
+                } else {
+                    self.tmp[i]
+                        .t
+                        .set_lengths(&self.tmp[i].lens)
+                        .expect("invalid table");
+                }
             }
+            let pt = match pick {
+                Pick::Cur => &self.cur[k].t,
+                Pick::Tmp(_) if reuse_cur => &self.cur[k].t,
+                Pick::Tmp(i) => &self.tmp[i].t,
+            };
             // Only tokens and literal blocks store their number of values (SPEC_SIMD.md 2.2).
             let hdr = if k == TOK || k == LITS { 2 } else { 0 };
-            if let Some(size) = t.t.block_size(&self.hist[..syms]).map(|b| hdr + b)
+            if let Some(size) = pt.block_size(&self.hist[..syms]).map(|b| hdr + b)
                 && size <= room
                 && size + n < limit
             {
@@ -1324,12 +1335,18 @@ impl Coder {
                 if hdr > 0 {
                     o[..2].copy_from_slice(&(v.len() as u16).to_le_bytes());
                 }
-                if self.pv.encode(&mut o[hdr..], v, &t.t).is_ok() {
+                if self.pv.encode(&mut o[hdr..], v, pt).is_ok() {
                     put_uvarint(recs, (size << 3 | mode) as u64);
                     out.n += size;
                     if let Pick::Tmp(i) = pick {
                         recs.extend_from_slice(&self.tmp[i].b[..n]);
-                        self.cur[k].clone_from(&self.tmp[i]);
+                        if reuse_cur {
+                            self.cur[k].mode = mode;
+                            self.cur[k].n = n;
+                            self.cur[k].b[..n].copy_from_slice(&self.tmp[i].b[..n]);
+                        } else {
+                            core::mem::swap(&mut self.cur[k], &mut self.tmp[i]);
+                        }
                         self.have[k] = true;
                     }
                     return;
@@ -1473,12 +1490,18 @@ fn tok_class_lens(h: &[u64; 256], cl: &mut [u8; 24], lens: &mut [u8; 256]) -> us
 fn limited_lens(w: &[u64], lim: &[u8], l: &mut [u8]) {
     l.fill(0);
     let mut sym = [0u8; 24];
-    let (mut n, mut max_lim) = (0, 0u8);
+    let mut ws = [0u64; 24];
+    let mut ls = [0u8; 24];
+    let (mut n, mut max_lim, mut min_lim) = (0usize, 0u8, u8::MAX);
     for (i, &x) in w.iter().enumerate() {
         if x > 0 {
             sym[n] = i as u8;
+            ws[n] = x;
+            let li = lim[i];
+            ls[n] = li;
             n += 1;
-            max_lim = max_lim.max(lim[i]);
+            max_lim = max_lim.max(li);
+            min_lim = min_lim.min(li);
         }
     }
     if n < 2 {
@@ -1492,51 +1515,92 @@ fn limited_lens(w: &[u64], lim: &[u8], l: &mut [u8]) {
         }
         return;
     }
-    let s = &mut sym[..n];
+    if n == 2 {
+        l[sym[0] as usize] = 1;
+        l[sym[1] as usize] = 1;
+        return;
+    }
+    // Stable insertion sort by ascending weight (keeping sym, ws, ls aligned).
     for i in 1..n {
+        let (sc, wc, lc) = (sym[i], ws[i], ls[i]);
         let mut j = i;
-        while j > 0 && w[s[j] as usize] < w[s[j - 1] as usize] {
-            s.swap(j, j - 1);
+        while j > 0 && ws[j - 1] > wc {
+            sym[j] = sym[j - 1];
+            ws[j] = ws[j - 1];
+            ls[j] = ls[j - 1];
             j -= 1;
         }
+        sym[j] = sc;
+        ws[j] = wc;
+        ls[j] = lc;
+    }
+    // Exact closed forms for n == 3 and n == 4 (all 2-4 symbol calls, including tok_class_lens's
+    // flag codes) with identical tie-breaking to package-merge, skipping the stack tables.
+    if n == 3 && min_lim >= 2 {
+        l[sym[0] as usize] = 2;
+        l[sym[1] as usize] = 2;
+        l[sym[2] as usize] = 1;
+        return;
+    }
+    if n == 4 && min_lim >= 3 {
+        if ws[0] + ws[1] < ws[3] {
+            l[sym[0] as usize] = 3;
+            l[sym[1] as usize] = 3;
+            l[sym[2] as usize] = 2;
+            l[sym[3] as usize] = 1;
+        } else {
+            l[sym[0] as usize] = 2;
+            l[sym[1] as usize] = 2;
+            l[sym[2] as usize] = 2;
+            l[sym[3] as usize] = 2;
+        }
+        return;
     }
     // items holds the symbol of each item of a level, or -1 for a package of two items of the
-    // level below. The selected items of a level are a prefix, and so are the items their
-    // packages select below.
-    let mut items = [[0i8; 48]; pivco::MAX_CODE_LEN + 1];
-    let (mut prev, mut cur) = ([0u64; 48], [0u64; 48]);
-    let mut np = 0;
+    // level below. Only slots written up to nc are read (k <= nc at every level), so avoid
+    // zero-initializing 1.3 KB on every call.
+    use core::mem::MaybeUninit;
+    let mut items: [[MaybeUninit<i8>; 48]; pivco::MAX_CODE_LEN + 1] =
+        [const { [MaybeUninit::uninit(); 48] }; pivco::MAX_CODE_LEN + 1];
+    let mut prev: [MaybeUninit<u64>; 48] = [MaybeUninit::uninit(); 48];
+    let mut cur: [MaybeUninit<u64>; 48] = [MaybeUninit::uninit(); 48];
+    let mut np = 0usize;
     for lev in (1..=max_lim).rev() {
         let it = &mut items[lev as usize];
-        let (mut nc, mut i, mut j) = (0, 0, 0);
+        let (mut nc, mut i, mut j) = (0usize, 0usize, 0usize);
         loop {
-            while i < n && lim[s[i] as usize] < lev {
+            while i < n && ls[i] < lev {
                 i += 1;
             }
-            if i < n && (j == np || w[s[i] as usize] <= prev[j]) {
-                it[nc] = s[i] as i8;
-                cur[nc] = w[s[i] as usize];
+            if i < n && (j == np || ws[i] <= unsafe { prev[j].assume_init() }) {
+                it[nc].write(sym[i] as i8);
+                cur[nc].write(ws[i]);
                 nc += 1;
                 i += 1;
             } else if j < np {
-                it[nc] = -1;
-                cur[nc] = prev[j];
+                it[nc].write(-1);
+                // SAFETY: j < np and prev[..np] was written in the previous iteration.
+                cur[nc].write(unsafe { prev[j].assume_init() });
                 nc += 1;
                 j += 1;
             } else {
                 break;
             }
         }
-        np = 0;
-        for p in cur[..nc].as_chunks::<2>().0 {
-            prev[np] = p[0] + p[1];
-            np += 1;
+        if lev > 1 {
+            np = nc >> 1;
+            for p in 0..np {
+                // SAFETY: 2*p + 1 < nc, so cur[2*p] and cur[2*p + 1] were just written.
+                prev[p].write(unsafe { cur[2 * p].assume_init() + cur[2 * p + 1].assume_init() });
+            }
         }
     }
-    let (mut lev, mut k) = (1, 2 * n - 2);
+    let (mut lev, mut k) = (1usize, 2 * n - 2);
     while k > 0 {
         let mut p = 0;
-        for &x in &items[lev][..k] {
+        for slot in &items[lev][..k] {
+            // SAFETY: k <= nc of level `lev` for a valid complete code.
+            let x = unsafe { slot.assume_init() };
             if x < 0 {
                 p += 1;
             } else {
