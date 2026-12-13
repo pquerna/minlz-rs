@@ -293,17 +293,23 @@ function main() {
     return;
   }
 
-  // One stored pass, then the pair measurements read it.
+  // One stored pass, then a full warm-up round so V8 has tiered the kernels up before any
+  // measurement (the first round of a fresh process is otherwise ~2% slow and dominates a
+  // single-run comparison).
   encodeAt(5, 1);
+  e.mlz_encode_range(5, 0, files[0].blocks.length, 2);
+  e.mlz_decode_range(0, files[0].blocks.length, 2);
+  e.mlz_encode(5, 2);
+  e.mlz_decode(2);
   start = performance.now();
   const calibMs = calib();
   for (const f of files) {
     f.encPair = pair(() => {
       if (e.mlz_encode_range(5, f.first, f.blocks.length, 1) === 0 && e.mlz_error() !== 0) die('encode failed');
-    }, 3);
+    }, 5);
     f.decPair = pair(() => {
       if (e.mlz_decode_range(f.first, f.blocks.length, 1) === 0 && e.mlz_error() !== 0) die('decode failed');
-    }, 5);
+    }, 11);
   }
   phases.encode = performance.now() - start;
 

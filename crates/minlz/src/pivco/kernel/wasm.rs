@@ -129,6 +129,63 @@ fn merge_cc16(m: u16, p: v128, q: v128) -> v128 {
     v128_bitselect(q, p, mask)
 }
 
+/// The inverse of `vert_pack` for SIMD128 lanes: 16 code fields of `d` bits per lane are cut
+/// out of the `d` columns with uniform shifts and mapped through `lut` with `i8x16_swizzle`.
+fn vert_unpack<const LN: usize>(out: &mut [u8], src: &[u8], d: u8, lut: &[u8]) {
+    let du = usize::from(d);
+    let mask = u8x16_splat(((1u32 << d) - 1) as u8);
+    // The 16-byte rows of the code-to-symbol table, loaded once per op. A d below 4 has a
+    // shorter table, whose one row loads 16 bytes: R2S_LEN pads that much past any first rank.
+    let rows = (lut.len() / 16).max(1);
+    let mut tabs = [i8x16_splat(0); 8];
+    // SAFETY: lut holds 2^d <= 128 bytes at a first rank of the padded R2S table.
+    unsafe {
+        for (c, t) in tabs[..rows].iter_mut().enumerate() {
+            *t = ld16(lut.as_ptr().add(16 * c));
+        }
+    }
+    for (o, blk) in out.chunks_exact_mut(8 * LN).zip(src.chunks_exact(LN * du)) {
+        let (op, bp) = (o.as_mut_ptr(), blk.as_ptr());
+        for q in (0..LN).step_by(16) {
+            // The d columns of these 16 lanes, then one vector per code position.
+            let mut cols = [i8x16_splat(0); 8];
+            for (j, col) in cols[..du].iter_mut().enumerate() {
+                // SAFETY: the block holds LN*d bytes, and j*LN + q + 16 <= LN*d.
+                *col = unsafe { ld16(bp.add(j * LN + q)) };
+            }
+            for s in 0..8 {
+                let bit = s * du;
+                let (b0, r0) = (bit >> 3, (bit & 7) as u32);
+                let lo = u8x16_shr(cols[b0], r0);
+                let v = if r0 + du as u32 > 8 {
+                    v128_or(lo, u8x16_shl(cols[b0 + 1], 8 - r0))
+                } else {
+                    lo
+                };
+                let code = v128_and(v, mask);
+                let sym = map16(code, &tabs[..rows]);
+                // SAFETY: out holds 8*LN bytes and s*LN + q + 16 <= 8*LN.
+                unsafe { st16(op.add(s * LN + q), sym) };
+            }
+        }
+    }
+}
+
+/// Maps the low 4 bits of each lane of `code` through the 16-byte rows of `tabs`.
+#[inline(always)]
+fn map16(code: v128, tabs: &[v128]) -> v128 {
+    let lo = v128_and(code, u8x16_splat(15));
+    let mut acc = i8x16_swizzle(tabs[0], lo);
+    if tabs.len() > 1 {
+        let hi = u8x16_shr(code, 4);
+        for (c, t) in tabs[1..].iter().enumerate() {
+            let m = i8x16_eq(hi, u8x16_splat(c as u8 + 1));
+            acc = v128_bitselect(i8x16_swizzle(*t, lo), acc, m);
+        }
+    }
+    acc
+}
+
 /// The `t` (1..=15) low bitmap bits at `bm`, read exactly.
 #[inline(always)]
 fn tail_bits(bm: &[u8], t: usize) -> u16 {
@@ -202,7 +259,7 @@ impl Kernels for Merge {
     fn merge_cc(out: &mut [u8], bm: &[u8], p: u8, q: u8) {
         let (pv, qv) = (i8x16_splat(p as i8), i8x16_splat(q as i8));
         let k = out.len();
-        let (mut j, mut o) = (0, out.as_mut_ptr());
+        let (mut j, o) = (0, out.as_mut_ptr());
         // SAFETY: 16 outputs are stored while j + 16 <= k, and the tail exactly.
         unsafe {
             while k - j >= 16 {
@@ -219,7 +276,7 @@ impl Kernels for Merge {
     }
 
     fn vert_unpack<const LN: usize>(out: &mut [u8], src: &[u8], d: u8, lut: &[u8]) {
-        super::generic_exec::Generic::vert_unpack::<LN>(out, src, d, lut)
+        vert_unpack::<LN>(out, src, d, lut)
     }
 
     fn nat_unpack(out: &mut [u8], src: &[u8], d: u8, lut: &[u8]) {
