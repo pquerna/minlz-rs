@@ -1424,12 +1424,44 @@ impl Table {
     /// cost returns the size in bits of histogram h[..syms] coded with t, and false if a value
     /// has no code.
     pub(super) fn cost(&self, h: &[u64; 256], syms: usize) -> (usize, bool) {
-        let (mut n, mut bad) = (0u64, 0u64);
-        for (&f, &l) in h[..syms].iter().zip(&self.lens[..syms]) {
-            n += f * l as u64;
-            bad |= f & ((l == 0) as u64).wrapping_neg();
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+        {
+            debug_assert!(syms <= 256);
+            // Every histogram count in MinLZ SIMD blocks fits in u32 (block <= 8 MB), and
+            // total bits (<= 8 MB * 12) fits comfortably in u32.
+            let (mut n, mut bad) = (0u32, 0u32);
+            let (hp, lp) = (h.as_ptr(), self.lens.as_ptr());
+            let mut i = 0usize;
+            // SAFETY: syms <= 256 == h.len() == self.lens.len().
+            unsafe {
+                while i + 2 <= syms {
+                    let f0 = *hp.add(i) as u32;
+                    let l0 = u32::from(*lp.add(i));
+                    let f1 = *hp.add(i + 1) as u32;
+                    let l1 = u32::from(*lp.add(i + 1));
+                    n = n.wrapping_add(f0 * l0 + f1 * l1);
+                    bad |= (f0 & ((l0 == 0) as u32).wrapping_neg())
+                        | (f1 & ((l1 == 0) as u32).wrapping_neg());
+                    i += 2;
+                }
+                if i < syms {
+                    let f = *hp.add(i) as u32;
+                    let l = u32::from(*lp.add(i));
+                    n = n.wrapping_add(f * l);
+                    bad |= f & ((l == 0) as u32).wrapping_neg();
+                }
+            }
+            return (n as usize, bad == 0);
         }
-        (n as usize, bad == 0)
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
+        {
+            let (mut n, mut bad) = (0u64, 0u64);
+            for (&f, &l) in h[..syms].iter().zip(&self.lens[..syms]) {
+                n += f * l as u64;
+                bad |= f & ((l == 0) as u64).wrapping_neg();
+            }
+            (n as usize, bad == 0)
+        }
     }
 
     /// Sets t to the Huffman code of h, as code lengths of stream k. h must not be empty.

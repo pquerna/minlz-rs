@@ -31,7 +31,7 @@ use crate::xxh3::Hasher;
 /// Shared direct-mapped decoder table cache slots across all 5 streams (power of two).
 /// Streams like LITS and TOK carry far more distinct tables than ESC/LL, so sharing a single
 /// direct-mapped table keyed by `(k, mode, raw)` yields higher hit rates for the same footprint.
-const DEC_CACHE_SLOTS: usize = 1024;
+const DEC_CACHE_SLOTS: usize = 2048;
 
 #[derive(Clone)]
 struct TableSlot {
