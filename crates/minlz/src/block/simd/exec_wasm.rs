@@ -218,13 +218,14 @@ unsafe fn store_delta_short(dst: *mut u8, r: usize, a: v128, b: v128) {
 /// wasm shadow stack.
 #[cold]
 #[inline(never)]
-unsafe fn copy_tail32(dst: *mut u8, src: *const u8, rem: usize) {
+unsafe fn copy_tail32(mut dst: *mut u8, mut src: *const u8, rem: usize) {
     // SAFETY: rules 1, 2, 4 cover 32-byte copies up to rem + SLACK; src/dst don't overlap < 32.
     unsafe {
-        let mut j = 0;
-        while j < rem {
-            copy32(dst.add(j), src.add(j));
-            j += 32;
+        let end = dst.add(rem);
+        while dst < end {
+            copy32(dst, src);
+            dst = dst.add(32);
+            src = src.add(32);
         }
     }
 }
@@ -268,18 +269,19 @@ unsafe fn copy_overlap_bytes(dst: *mut u8, r: usize, ml: usize) {
     }
 }
 
-/// Runs one expanded operation using running `dp`/`litp` pointers and register-resident `gi`/`err`
-/// (no `&mut` escapes to `#[inline(never)]` helpers).
+/// Runs one expanded operation using running `dp`/`litp`/`escp` pointers and register-resident
+/// `err` (no `&mut` escapes to `#[inline(never)]` helpers).
+/// When `NO_ESC` is true, the caller proved `ll <= MAX_LEN` and `ml_in <= MAX_LEN`, so the
+/// entire operation runs straight-line with no escape branches or `copy_tail32` loops.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn step_op<const DELTA: bool, const FLAT: bool, const LOAD_RAW: bool>(
+unsafe fn step_op<const DELTA: bool, const FLAT: bool, const LOAD_RAW: bool, const NO_ESC: bool>(
     dst_base: *mut u8,
     rawp: *const u8,
-    escp: *const u8,
+    escp: &mut *const u8,
     dp: &mut *mut u8,
     litp: &mut *const u8,
     last: &mut usize,
-    gi: &mut usize,
     pos: &mut usize,
     rw: &mut u64,
     err: &mut usize,
@@ -321,9 +323,9 @@ unsafe fn step_op<const DELTA: bool, const FLAT: bool, const LOAD_RAW: bool>(
             v128_store(cur_dp.cast(), la);
             v128_store(cur_dp.add(16).cast(), lb);
         }
-        if ll > MAX_LEN {
-            let e = *escp.add(*gi) as usize;
-            *gi += 1;
+        if !NO_ESC && ll > MAX_LEN {
+            let e = **escp as usize;
+            *escp = escp.add(1);
             ll = (MAX_LEN + 1) + e;
             copy_tail32(cur_dp.add(32), cur_lp.add(32), e + 1);
         }
@@ -335,26 +337,30 @@ unsafe fn step_op<const DELTA: bool, const FLAT: bool, const LOAD_RAW: bool>(
         let nd = m_dp.addr() - dst_base.addr();
         let mut ml = ml_in;
         if FLAT {
-            let r = (*last).max(ml.min(MAX_LEN)).min(nd);
+            let r = if NO_ESC {
+                (*last).max(ml).min(nd)
+            } else {
+                (*last).max(ml.min(MAX_LEN)).min(nd)
+            };
             let sp = m_dp.sub(r);
             copy32(m_dp, sp);
-            if ml > MAX_LEN {
-                let e = *escp.add(*gi) as usize;
-                *gi += 1;
+            if !NO_ESC && ml > MAX_LEN {
+                let e = **escp as usize;
+                *escp = escp.add(1);
                 ml = (MAX_LEN + 1) + e;
                 copy_tail32(m_dp.add(32), sp.add(32), e + 1);
             }
         } else {
             let r = (*last).min(nd);
-            if ml <= MAX_LEN {
+            if NO_ESC || ml <= MAX_LEN {
                 if r >= ml {
                     copy32(m_dp, m_dp.sub(r));
                 } else {
                     copy_overlap_small(m_dp, r);
                 }
             } else {
-                let e = *escp.add(*gi) as usize;
-                *gi += 1;
+                let e = **escp as usize;
+                *escp = escp.add(1);
                 ml = (MAX_LEN + 1) + e;
                 if r < MAX_LEN {
                     *err = 1;
@@ -382,7 +388,7 @@ unsafe fn exec_loop<const DELTA: bool, const FLAT: bool>(
     mut llp: *const u8,
     mut offp: *const u8,
     rawp: *const u8,
-    escp: *const u8,
+    mut escp: *const u8,
     mut left: usize,
     mut pos: usize,
     st: &mut [usize; 4],
@@ -391,46 +397,84 @@ unsafe fn exec_loop<const DELTA: bool, const FLAT: bool>(
     // SAFETY: st[0] and st[1] are in bounds of dst and lits; memory rule 3 covers batch loads.
     unsafe {
         let (mut dp, mut litp, mut last) = (dst.add(st[0]), lits.add(st[1]), st[2]);
-        let (mut gi, mut rw, mut err) = (0usize, 0u64, st[3]);
+        let (mut rw, mut err) = (0u64, st[3]);
         while left >= 8 {
             let mut tw = tokp.cast::<u64>().read_unaligned();
             tokp = tokp.add(8);
             let mut lw = expand8((tw >> 1) & ONES, &mut llp);
             let mut sw = expand8(!tw & ONES, &mut offp);
-            for _ in 0..4 {
-                step_op::<DELTA, FLAT, true>(
-                    dst,
-                    rawp,
-                    escp,
-                    &mut dp,
-                    &mut litp,
-                    &mut last,
-                    &mut gi,
-                    &mut pos,
-                    &mut rw,
-                    &mut err,
-                    (tw as u8 >> 2) as usize,
-                    (lw as u8) as usize,
-                    (sw as u8) as usize,
-                );
-                step_op::<DELTA, FLAT, false>(
-                    dst,
-                    rawp,
-                    escp,
-                    &mut dp,
-                    &mut litp,
-                    &mut last,
-                    &mut gi,
-                    &mut pos,
-                    &mut rw,
-                    &mut err,
-                    ((tw >> 8) as u8 >> 2) as usize,
-                    ((lw >> 8) as u8) as usize,
-                    ((sw >> 8) as u8) as usize,
-                );
-                tw >>= 16;
-                lw >>= 16;
-                sw >>= 16;
+            // SWAR escape check across all 8 ops: ll == 33 has bits 5 & 0 set (valid ll <= 33);
+            // ml == 33 (tok in 132..=135) has bits 7 & 2 set (valid tok <= 135). Neither shift
+            // bleeds across byte boundaries into the masked bit.
+            let has_esc = (((lw & (lw >> 5)) & ONES) | ((tw & (tw >> 5)) & (ONES << 2))) != 0;
+            if !has_esc {
+                for _ in 0..4 {
+                    step_op::<DELTA, FLAT, true, true>(
+                        dst,
+                        rawp,
+                        &mut escp,
+                        &mut dp,
+                        &mut litp,
+                        &mut last,
+                        &mut pos,
+                        &mut rw,
+                        &mut err,
+                        (tw as u8 >> 2) as usize,
+                        (lw as u8) as usize,
+                        (sw as u8) as usize,
+                    );
+                    step_op::<DELTA, FLAT, false, true>(
+                        dst,
+                        rawp,
+                        &mut escp,
+                        &mut dp,
+                        &mut litp,
+                        &mut last,
+                        &mut pos,
+                        &mut rw,
+                        &mut err,
+                        ((tw >> 8) as u8 >> 2) as usize,
+                        ((lw >> 8) as u8) as usize,
+                        ((sw >> 8) as u8) as usize,
+                    );
+                    tw >>= 16;
+                    lw >>= 16;
+                    sw >>= 16;
+                }
+            } else {
+                for _ in 0..4 {
+                    step_op::<DELTA, FLAT, true, false>(
+                        dst,
+                        rawp,
+                        &mut escp,
+                        &mut dp,
+                        &mut litp,
+                        &mut last,
+                        &mut pos,
+                        &mut rw,
+                        &mut err,
+                        (tw as u8 >> 2) as usize,
+                        (lw as u8) as usize,
+                        (sw as u8) as usize,
+                    );
+                    step_op::<DELTA, FLAT, false, false>(
+                        dst,
+                        rawp,
+                        &mut escp,
+                        &mut dp,
+                        &mut litp,
+                        &mut last,
+                        &mut pos,
+                        &mut rw,
+                        &mut err,
+                        ((tw >> 8) as u8 >> 2) as usize,
+                        ((lw >> 8) as u8) as usize,
+                        ((sw >> 8) as u8) as usize,
+                    );
+                    tw >>= 16;
+                    lw >>= 16;
+                    sw >>= 16;
+                }
             }
             left -= 8;
         }
@@ -439,14 +483,13 @@ unsafe fn exec_loop<const DELTA: bool, const FLAT: bool>(
             let mut lw = expand8((tw >> 1) & ONES, &mut llp);
             let mut sw = expand8(!tw & ONES, &mut offp);
             while left > 0 {
-                step_op::<DELTA, FLAT, true>(
+                step_op::<DELTA, FLAT, true, false>(
                     dst,
                     rawp,
-                    escp,
+                    &mut escp,
                     &mut dp,
                     &mut litp,
                     &mut last,
-                    &mut gi,
                     &mut pos,
                     &mut rw,
                     &mut err,
