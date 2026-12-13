@@ -455,9 +455,10 @@ pub extern "C" fn mlz_calib(iters: u32) -> u64 {
     x ^ f.to_bits()
 }
 
-/// Forces the SIMD block and pivco tiers of this thread to the portable kernels (`on`), or back
-/// to the best tier. `bench/wasm/run.mjs` measures both sides of a change back to back.
+/// Forces the tiers of this thread to the portable kernels for `mask`
+/// (`minlz::cpu::FORCE_EXEC_GO`, `FORCE_PIVCO_GENERIC`), or back to the best for 0.
+/// `bench/wasm/run.mjs` measures both sides of a change back to back.
 #[unsafe(no_mangle)]
-pub extern "C" fn mlz_force(on: u32) {
-    minlz::cpu::force_generic(on != 0);
+pub extern "C" fn mlz_force(mask: u32) {
+    minlz::cpu::force(mask);
 }

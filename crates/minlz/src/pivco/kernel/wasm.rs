@@ -232,3 +232,113 @@ impl Kernels for Merge {
 pub(super) fn exec(p: &mut Program<'_>) -> Result<(), usize> {
     exec_with::<Merge>(p)
 }
+
+// ---------------------------------------------------------------------------------------
+// Partitions (the encoder's node split).
+
+/// `CTAB[m]` are the lanes of the 8 ranks selected by mask `m`, in order, then 0x80 (which
+/// `i8x16_swizzle` turns into a zero), so one swizzle compacts one side of a step.
+const fn ctabs() -> [[u8; 16]; 256] {
+    let mut t = [[0x80u8; 16]; 256];
+    let mut m = 0;
+    while m < 256 {
+        let (mut q, mut k) = (0, 0);
+        while k < 8 {
+            if m >> k & 1 != 0 {
+                t[m][q] = k as u8;
+                q += 1;
+            }
+            k += 1;
+        }
+        m += 1;
+    }
+    t
+}
+
+pub(super) static CTAB: Row<256> = Row(ctabs());
+
+/// The compaction index vector of mask `m`.
+#[inline(always)]
+fn ctab(m: u8) -> v128 {
+    // SAFETY: the table holds 256 16-byte rows.
+    unsafe { ld16(CTAB.0[usize::from(m)].as_ptr()) }
+}
+
+/// Writes the bitmap of `rank > thr` and returns how many ranks are above it.
+pub(super) fn part_none(ranks: &[u8], bm: &mut [u8], thr: u8) -> usize {
+    let n = ranks.len();
+    let j = n & !15;
+    let t = u8x16_splat(thr);
+    let (mut nr, mut i) = (0, 0);
+    // SAFETY: 16 ranks are read while i + 16 <= j <= n, and their 2 bitmap bytes are written
+    // while i/8 + 2 <= ceil(n/8).
+    unsafe {
+        while i < j {
+            let v = ld16(ranks.as_ptr().add(i));
+            let bits = i8x16_bitmask(u8x16_gt(v, t)) as u16;
+            bm[i / 8..i / 8 + 2].copy_from_slice(&bits.to_le_bytes());
+            nr += bits.count_ones() as usize;
+            i += 16;
+        }
+    }
+    nr + super::generic::part_none_generic(&ranks[j..], &mut bm[j / 8..], thr)
+}
+
+/// Writes the bitmap of `rank > thr` and the above-threshold ranks, in order, to `right`.
+pub(super) fn part_right(ranks: &[u8], right: &mut [u8], bm: &mut [u8], thr: u8) -> usize {
+    let n = ranks.len();
+    let j = n & !7;
+    let t = u8x16_splat(thr);
+    let (mut nr, mut i) = (0, 0);
+    let (rp, wp) = (ranks.as_ptr(), right.as_mut_ptr());
+    // SAFETY: 8 ranks are read while i + 8 <= j, 8 rights are stored at nr + 8 <= n (the
+    // caller passes RANK_SLACK more), and the bitmap byte at i/8 is in range.
+    unsafe {
+        while i < j {
+            let v = v128_load64_zero(rp.add(i).cast());
+            let bits = i8x16_bitmask(u8x16_gt(v, t)) as u8;
+            *bm.get_unchecked_mut(i / 8) = bits;
+            let c = i8x16_swizzle(v, ctab(bits));
+            wp.add(nr)
+                .cast::<u64>()
+                .write_unaligned(i64x2_extract_lane::<0>(c) as u64);
+            nr += bits.count_ones() as usize;
+            i += 8;
+        }
+    }
+    nr + super::generic::part_right_generic(&ranks[j..], &mut right[nr..], &mut bm[j / 8..], thr)
+}
+
+/// Like [`part_right`], and compacts the ranks at or below `thr` in place into `ranks[..nr_left]`.
+pub(super) fn part_full(ranks: &mut [u8], right: &mut [u8], bm: &mut [u8], thr: u8) -> usize {
+    let n = ranks.len();
+    let j = n & !7;
+    let t = u8x16_splat(thr);
+    let (mut nl, mut nr, mut i) = (0, 0, 0);
+    let (rp, wp) = (ranks.as_mut_ptr(), right.as_mut_ptr());
+    // SAFETY: 8 ranks are read while i + 8 <= j; the left ranks are stored at nl + 8 <= i + 8,
+    // so they land on ranks already read; the rights at nr + 8 <= n with RANK_SLACK.
+    unsafe {
+        while i < j {
+            let v = v128_load64_zero(rp.add(i).cast());
+            let bits = i8x16_bitmask(u8x16_gt(v, t)) as u8;
+            *bm.get_unchecked_mut(i / 8) = bits;
+            let pc = bits.count_ones() as usize;
+            let c = i8x16_swizzle(v, ctab(bits));
+            wp.add(nr)
+                .cast::<u64>()
+                .write_unaligned(i64x2_extract_lane::<0>(c) as u64);
+            let l = i8x16_swizzle(v, ctab(!bits));
+            rp.add(nl)
+                .cast::<u64>()
+                .write_unaligned(i64x2_extract_lane::<0>(l) as u64);
+            nr += pc;
+            nl += 8 - pc;
+            i += 8;
+        }
+    }
+    let tr = super::generic::part_full_generic(&mut ranks[j..], &mut right[nr..], &mut bm[j / 8..], thr);
+    // The tail's lefts sit at ranks[j..n - tr]; move them after the vector ones.
+    ranks.copy_within(j..n - tr, j - nr);
+    nr + tr
+}

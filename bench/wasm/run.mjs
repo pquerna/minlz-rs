@@ -190,7 +190,7 @@ function main() {
   // Paired A/B: the same pass with the SIMD128 tier on and off, back to back, so a change in the
   // machine's speed between runs cannot make a tier look better or worse. On a build without the
   // tier both sides run the same kernels, which makes the ratio 1.
-  const WASM_BITS = 64 | 128;
+  const WASM_BITS = 1 | 2;
   function pair(fn, reps) {
     const on = [];
     const off = [];
@@ -200,7 +200,7 @@ function main() {
       fn();
       on.push(performance.now() - ts);
       checkError(0, 'paired on');
-      e.mlz_force(1);
+      e.mlz_force(WASM_BITS);
       ts = performance.now();
       fn();
       off.push(performance.now() - ts);

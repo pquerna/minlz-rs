@@ -172,6 +172,21 @@ pub const ARENA_SLACK: usize = 128;
 /// The scratch size passed to [`Tier::histogram`].
 pub const HIST_SCRATCH: usize = 4 * 16384 + 64;
 
+/// Runs the SIMD128 arm where the module exists, else the portable one. The unused arm is
+/// dropped before name resolution, so a non-wasm build never sees `wasm::`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+macro_rules! wasm_arm {
+    ($wasm:expr, $generic:expr) => {
+        $wasm
+    };
+}
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
+macro_rules! wasm_arm {
+    ($wasm:expr, $generic:expr) => {
+        $generic
+    };
+}
+
 /// Loads a little-endian value from `b[i..]`.
 #[inline(always)]
 pub(super) fn load16(b: &[u8], i: usize) -> u16 {
@@ -224,7 +239,7 @@ impl fmt::Display for Tier {
 impl Tier {
     /// Returns the fastest tier usable on this CPU.
     pub fn best() -> Tier {
-        if cpu::forced_generic() {
+        if cpu::forced(cpu::FORCE_PIVCO_GENERIC) {
             return Tier::Generic;
         }
         if cpu::has(cpu::PIVCO_AVX512) {
@@ -304,6 +319,10 @@ impl Tier {
             Tier::Neon if cpu::has(cpu::NEON) => unsafe {
                 neon::part_full_neon(ranks, right, bm, thr)
             },
+            Tier::Wasm => wasm_arm!(
+                wasm::part_full(ranks, right, bm, thr),
+                generic::part_full_generic(ranks, right, bm, thr)
+            ),
             _ => generic::part_full_generic(ranks, right, bm, thr),
         }
     }
@@ -327,6 +346,10 @@ impl Tier {
             Tier::Neon if cpu::has(cpu::NEON) => unsafe {
                 neon::part_right_neon(ranks, right, bm, thr)
             },
+            Tier::Wasm => wasm_arm!(
+                wasm::part_right(ranks, right, bm, thr),
+                generic::part_right_generic(ranks, right, bm, thr)
+            ),
             _ => generic::part_right_generic(ranks, right, bm, thr),
         }
     }
@@ -348,6 +371,10 @@ impl Tier {
             #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
             // SAFETY: the guard checked the CPU features.
             Tier::Neon if cpu::has(cpu::NEON) => unsafe { neon::part_none_neon(ranks, bm, thr) },
+            Tier::Wasm => wasm_arm!(
+                wasm::part_none(ranks, bm, thr),
+                generic::part_none_generic(ranks, bm, thr)
+            ),
             _ => generic::part_none_generic(ranks, bm, thr),
         }
     }

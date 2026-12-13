@@ -39,29 +39,36 @@ pub const PIVCO_WASM: u32 = 128;
 
 static DISABLED: AtomicU32 = AtomicU32::new(0);
 
+/// [`force`] this bit to run the SIMD block operation loops and stats with the portable code.
+pub const FORCE_EXEC_GO: u32 = 1;
+/// [`force`] this bit to run the pivco kernels with the portable code.
+pub const FORCE_PIVCO_GENERIC: u32 = 2;
+
 #[cfg(feature = "unstable-internals")]
 thread_local! {
-    /// Set by [`force_generic`], for tools that compare the tiers of one build.
-    static FORCE_GENERIC: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    /// Set by [`force`], for tools that compare the tiers of one build.
+    static FORCED: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
 }
 
-/// Forces the SIMD block and pivco tiers of this thread to the portable kernels (`on`), or back
-/// to the best tier the CPU has. It is for `unstable-internals` tools that measure one build's
-/// tiers against each other, so it is not covered by semver.
+/// Forces the tiers of this thread to the portable kernels for the bits in `mask`
+/// ([`FORCE_EXEC_GO`], [`FORCE_PIVCO_GENERIC`]), or back to the best tier the CPU has for 0.
+/// It is for `unstable-internals` tools that measure one build's tiers against each other, so
+/// it is not covered by semver.
 #[cfg(feature = "unstable-internals")]
-pub fn force_generic(on: bool) {
-    FORCE_GENERIC.with(|c| c.set(on));
+pub fn force(mask: u32) {
+    FORCED.with(|c| c.set(mask));
 }
 
-/// Reports whether [`force_generic`] turned the portable kernels on for this thread.
+/// Reports whether [`force`] turned the portable code on for `bit` on this thread.
 #[inline]
-pub(crate) fn forced_generic() -> bool {
+pub(crate) fn forced(bit: u32) -> bool {
     #[cfg(feature = "unstable-internals")]
     {
-        FORCE_GENERIC.try_with(|c| c.get()).unwrap_or(false)
+        FORCED.try_with(|c| c.get() & bit != 0).unwrap_or(false)
     }
     #[cfg(not(feature = "unstable-internals"))]
     {
+        let _ = bit;
         false
     }
 }

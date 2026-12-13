@@ -311,13 +311,13 @@ impl Tier {
     }
 
     /// The tier of the decodes of this thread: [`Tier::best`], or in tests and fuzz targets the
-    /// tier [`simd_tiers`] or `fuzz_tiers` forces, or [`cpu::force_generic`] the Go loops.
+    /// tier [`simd_tiers`] or `fuzz_tiers` forces, or [`cpu::force`] the Go loops.
     pub(crate) fn current() -> Tier {
         #[cfg(any(test, fuzzing))]
         if let Some((t, _)) = FORCED.get() {
             return t;
         }
-        if crate::cpu::forced_generic() {
+        if crate::cpu::forced(crate::cpu::FORCE_EXEC_GO) {
             return Tier::Go;
         }
         Tier::best()
