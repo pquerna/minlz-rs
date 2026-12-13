@@ -15,7 +15,7 @@
 //! The parser of LevelSuperFastSIMD, a port of `(*simdEncoder).encodeFastBlockGo` and
 //! `encodeFastBlockGo64K` of Go's `encode_l0.go`.
 
-use super::encode::{Encoder, match_back};
+use super::encode::{Encoder, match_back, match_fwd8};
 use super::parse_block::Entry;
 use crate::block::format::INPUT_MARGIN;
 use crate::block::hash::hash8;
@@ -80,18 +80,10 @@ impl<'a> Encoder<'a> {
                     let i = base - repeat;
                     // SAFETY: i < base <= s + 1.
                     base -= unsafe { match_back(src, base, i, i.min(base - next_emit)) };
-                    let mut candidate = s - repeat + 4 + CHECK_REP;
+                    let candidate = s - repeat + 4 + CHECK_REP;
                     s += 4 + CHECK_REP;
-                    while s <= s_limit {
-                        // SAFETY: candidate < s <= s_limit.
-                        let diff = unsafe { load64(src, s) ^ load64(src, candidate) };
-                        if diff != 0 {
-                            s += diff.trailing_zeros() as usize >> 3;
-                            break;
-                        }
-                        s += 8;
-                        candidate += 8;
-                    }
+                    // SAFETY: candidate < s <= src.len().
+                    s = unsafe { match_fwd8(src, s, candidate) };
                     if self.fast(src, next_emit, base, s, repeat) {
                         self.put_lits(src, next_emit, base - next_emit);
                         let t = 1 | self.put_ll(base - next_emit);
@@ -138,16 +130,8 @@ impl<'a> Encoder<'a> {
             repeat = base - candidate;
             s += 8;
             candidate += 8;
-            while s + 8 <= src.len() {
-                // SAFETY: candidate < s.
-                let diff = unsafe { load64(src, s) ^ load64(src, candidate) };
-                if diff != 0 {
-                    s += diff.trailing_zeros() as usize >> 3;
-                    break;
-                }
-                s += 8;
-                candidate += 8;
-            }
+            // SAFETY: candidate < s <= src.len().
+            s = unsafe { match_fwd8(src, s, candidate) };
             if self.fast(src, next_emit, base, s, repeat) {
                 let b = self.put_offset(repeat);
                 self.put_bits(b);
@@ -182,16 +166,8 @@ impl<'a> Encoder<'a> {
                 base = s;
                 s += 8;
                 candidate += 8;
-                while s + 8 <= src.len() {
-                    // SAFETY: candidate < s.
-                    let diff = unsafe { load64(src, s) ^ load64(src, candidate) };
-                    if diff != 0 {
-                        s += diff.trailing_zeros() as usize >> 3;
-                        break;
-                    }
-                    s += 8;
-                    candidate += 8;
-                }
+                // SAFETY: candidate < s <= src.len().
+                s = unsafe { match_fwd8(src, s, candidate) };
                 if self.one_op(repeat, s - base) {
                     let b = self.put_offset(repeat);
                     self.put_bits(b);

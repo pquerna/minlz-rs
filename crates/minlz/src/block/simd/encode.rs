@@ -378,6 +378,47 @@ pub(super) unsafe fn match_at(src: &[u8], a: usize, b: usize) -> usize {
     n
 }
 
+/// Extends a match from `(s, candidate)` forward in 8-byte steps while `s + 8 <= src.len()`,
+/// returning the updated `s` (matching the exact stop condition of `parse_block` / `parse_fast`
+/// so encoded output stays byte-identical). Uses 16-byte SIMD128 compares on `wasm32`.
+///
+/// # Safety
+/// `candidate < s <= src.len()` must hold.
+#[inline(always)]
+pub(super) unsafe fn match_fwd8(src: &[u8], mut s: usize, mut candidate: usize) -> usize {
+    debug_assert!(candidate < s && s <= src.len());
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        use core::arch::wasm32::{i8x16_bitmask, i8x16_eq, v128_load};
+        let p = src.as_ptr();
+        while s + 16 <= src.len() {
+            // SAFETY: candidate < s and s + 16 <= src.len().
+            let (x, y) = unsafe {
+                (
+                    v128_load(p.add(s).cast()),
+                    v128_load(p.add(candidate).cast()),
+                )
+            };
+            let m = i8x16_bitmask(i8x16_eq(x, y)) as u32;
+            if m != 0xFFFF {
+                return s + m.trailing_ones() as usize;
+            }
+            s += 16;
+            candidate += 16;
+        }
+    }
+    while s + 8 <= src.len() {
+        // SAFETY: candidate < s and s + 8 <= src.len().
+        let diff = unsafe { load64(src, s) ^ load64(src, candidate) };
+        if diff != 0 {
+            return s + (diff.trailing_zeros() as usize >> 3);
+        }
+        s += 8;
+        candidate += 8;
+    }
+    s
+}
+
 /// Returns how many bytes match before src[a] and src[b], at most max: the back-extension of
 /// the parsers, in a form that keeps LLVM from deriving an induction variable for every value
 /// used after it.
@@ -611,9 +652,27 @@ impl<'a> Encoder<'a> {
         if ll > MAX_LEN {
             self.s.buf[n..n + ll].copy_from_slice(&src[from..from + ll]);
         } else {
-            // An array copy inlines, where LLVM merges two copy_from_slice into one memcpy call.
-            let d: &mut [u8; MAX_LEN] = (&mut self.s.buf[n..n + MAX_LEN]).try_into().unwrap();
-            *d = src[from..from + MAX_LEN].try_into().unwrap();
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+            {
+                use core::arch::wasm32::{v128_load, v128_store};
+                debug_assert!(from + MAX_LEN <= src.len() && n + MAX_LEN <= self.s.buf.len());
+                // SAFETY: caller checked `fast()` (`src.len() - from >= MAX_LEN`), and
+                // `n <= from` with `s.buf.len() >= src.len()`, so both 32-byte spans are valid.
+                unsafe {
+                    let sp = src.as_ptr().add(from);
+                    let dp = self.s.buf.as_mut_ptr().add(n);
+                    let a = v128_load(sp.cast());
+                    let b = v128_load(sp.add(16).cast());
+                    v128_store(dp.cast(), a);
+                    v128_store(dp.add(16).cast(), b);
+                }
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
+            {
+                // An array copy inlines, where LLVM merges two copy_from_slice into one memcpy call.
+                let d: &mut [u8; MAX_LEN] = (&mut self.s.buf[n..n + MAX_LEN]).try_into().unwrap();
+                *d = src[from..from + MAX_LEN].try_into().unwrap();
+            }
         }
         self.n_lits += ll;
         self.pos += ll;
