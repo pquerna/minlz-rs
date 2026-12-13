@@ -1337,7 +1337,8 @@ impl Coder {
                     let tmp = &self.tmp[i];
                     (mode, n) = (tmp.mode, tmp.n);
                     let raw = &tmp.b[..n];
-                    let mut idx = k * TABLE_CACHE_SLOTS + hash_table_key(mode, raw);
+                    let mut idx = k * TABLE_CACHE_SLOTS
+                        + (hash_table_key(mode, raw) & (TABLE_CACHE_SLOTS - 1));
                     let hit = |c: &Table| {
                         c.t.valid() && c.mode == mode && c.n == n && c.b[..n] == *raw
                     };

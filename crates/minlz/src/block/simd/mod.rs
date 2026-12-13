@@ -252,7 +252,8 @@ const fn new_layout(k: usize, lo: usize, hi: usize) -> Layout {
 /// caches so recurring tables across blocks hit with zero `Table::build_inner` work.
 pub(crate) const TABLE_CACHE_SLOTS: usize = 64;
 
-/// Fast hash over `(mode, raw)` into `0..TABLE_CACHE_SLOTS` (valid serialized tables are 5..=128 B).
+/// Fast hash over `(mode, raw)` (valid serialized tables are 5..=128 bytes).
+/// Callers mask with `(SLOTS - 1)` for their power-of-two cache size.
 #[inline(always)]
 pub(crate) fn hash_table_key(mode: usize, raw: &[u8]) -> usize {
     let n = raw.len();
@@ -276,7 +277,7 @@ pub(crate) fn hash_table_key(mode: usize, raw: &[u8]) -> usize {
             h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
         }
     }
-    ((h ^ (h >> 32)) >> 24) as usize & (TABLE_CACHE_SLOTS - 1)
+    ((h ^ (h >> 32)) >> 24) as usize
 }
 
 /// Reads the reverse varint that ends at the end of `b`.

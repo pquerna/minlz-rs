@@ -189,6 +189,7 @@ macro_rules! wasm_arm {
 
 /// Loads a little-endian value from `b[i..]`.
 #[inline(always)]
+#[allow(dead_code, reason = "used by x86/aarch64/tests")]
 pub(super) fn load16(b: &[u8], i: usize) -> u16 {
     u16::from_le_bytes(b[i..i + 2].try_into().unwrap())
 }
@@ -201,6 +202,7 @@ pub(super) fn load64(b: &[u8], i: usize) -> u64 {
 
 /// Stores `v` little-endian to `b[i..]`.
 #[inline(always)]
+#[allow(dead_code, reason = "used by non-wasm targets")]
 pub(super) fn store64(b: &mut [u8], i: usize, v: u64) {
     b[i..i + 8].copy_from_slice(&v.to_le_bytes());
 }

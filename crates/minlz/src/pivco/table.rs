@@ -15,8 +15,10 @@
 use core::mem::MaybeUninit;
 
 use super::kernel::{
-    KIND_BOTH, KIND_FLAT, KIND_FULL, KIND_LEAF_LEFT, R2S_LEN, Rec, load64, store64,
+    KIND_BOTH, KIND_FLAT, KIND_FULL, KIND_LEAF_LEFT, R2S_LEN, Rec,
 };
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
+use super::kernel::{load64, store64};
 use super::{ERR_CODE_LEN, ERR_KRAFT, ERR_NO_SYMBOLS, Error, MAX_CODE_LEN};
 
 /// Code lengths and the coding tree derived from them. The tree is a pure function of the
@@ -114,26 +116,25 @@ impl Table {
             return Err(ERR_CODE_LEN);
         }
         self.lens = *lens;
-        self.build_inner(true, false)
+        self.build_inner(lens, true, false)
     }
 
     /// Variant of [`Table::set_lengths`] for the MinLZ SIMD decoder: rejects a lone symbol
     /// whose length is not 1 (avoiding a separate `used`/`sum` scan in the caller), and skips
-    /// populating `s2r` when `build_s2r` is false.
+    /// populating `s2r` and `self.lens` when `build_s2r` is false.
     pub(crate) fn set_lengths_simd(
         &mut self,
         lens: &[u8; 256],
         build_s2r: bool,
     ) -> Result<(), Error> {
-        if self.nsched != 0 && self.lens == *lens {
-            return Ok(());
-        }
         self.nsched = 0;
         if any_len_ge_16(lens) {
             return Err(ERR_CODE_LEN);
         }
-        self.lens = *lens;
-        self.build_inner(build_s2r, true)
+        if build_s2r {
+            self.lens = *lens;
+        }
+        self.build_inner(lens, build_s2r, true)
     }
 
     /// Reports whether the table is built.
@@ -239,63 +240,89 @@ impl Table {
     }
 
     /// Ports upstream `pivco_build_decode_core` and the tail of `pivco_build_codec_table`
-    /// (`src/huffman_table.c`) on the lengths, which must all be below 16.
-    fn build_inner(&mut self, build_s2r: bool, single_len1: bool) -> Result<(), Error> {
+    /// (`src/huffman_table.c`) on the lengths `l`, which must all be below 16.
+    fn build_inner(
+        &mut self,
+        l: &[u8; 256],
+        build_s2r: bool,
+        single_len1: bool,
+    ) -> Result<(), Error> {
         // Symbols are counted and placed in 8 interleaved segments of the symbol range (C
         // uses 4 quarters): neighboring symbols often share a length, and every counter or
         // cursor update waits for the previous one of its segment and length.
         // The segments only span the symbols up to the last 8 with a length: small alphabets
         // leave the rest 0, and symbols of length 0 are never placed.
-        let l = &self.lens;
         let lp = l.as_ptr();
         let mut q = 32usize;
-        while q > 1 && load64(l, 8 * q - 8) == 0 {
-            q -= 1;
+        // SAFETY: `8 * q - 8` stays inside `0..256` while `q > 1`.
+        unsafe {
+            while q > 1 && lp.add(8 * q - 8).cast::<u64>().read_unaligned() == 0 {
+                q -= 1;
+            }
         }
         let mut h = [[0u8; 16]; 8];
-        // SAFETY: 8 * q <= 256 = self.lens.len(), so s * q + i < 256 for all s in 0..8, i in 0..q.
+        let hp = h.as_mut_ptr().cast::<u8>();
+        // SAFETY: 8 * q <= 256 = l.len(), so s * q + i < 256; each bucket index is masked `& 15`
+        // so `s * 16 + bucket < 128`.
         unsafe {
             let (p0, p1, p2, p3) = (lp, lp.add(q), lp.add(2 * q), lp.add(3 * q));
             let (p4, p5, p6, p7) = (lp.add(4 * q), lp.add(5 * q), lp.add(6 * q), lp.add(7 * q));
             for i in 0..q {
-                h[0][usize::from(*p0.add(i) & 15)] += 1;
-                h[1][usize::from(*p1.add(i) & 15)] += 1;
-                h[2][usize::from(*p2.add(i) & 15)] += 1;
-                h[3][usize::from(*p3.add(i) & 15)] += 1;
-                h[4][usize::from(*p4.add(i) & 15)] += 1;
-                h[5][usize::from(*p5.add(i) & 15)] += 1;
-                h[6][usize::from(*p6.add(i) & 15)] += 1;
-                h[7][usize::from(*p7.add(i) & 15)] += 1;
+                *hp.add(usize::from(*p0.add(i) & 15)) += 1;
+                *hp.add(16 + usize::from(*p1.add(i) & 15)) += 1;
+                *hp.add(32 + usize::from(*p2.add(i) & 15)) += 1;
+                *hp.add(48 + usize::from(*p3.add(i) & 15)) += 1;
+                *hp.add(64 + usize::from(*p4.add(i) & 15)) += 1;
+                *hp.add(80 + usize::from(*p5.add(i) & 15)) += 1;
+                *hp.add(96 + usize::from(*p6.add(i) & 15)) += 1;
+                *hp.add(112 + usize::from(*p7.add(i) & 15)) += 1;
+            }
+            // The symbols past the segments have length 0.
+            *hp = (*hp).wrapping_add((256 - 8 * q) as u8);
+        }
+        let mut count = [0u16; 16];
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+        {
+            use core::arch::wasm32::{
+                i16x8_add, u16x8_extend_high_u8x16, u16x8_extend_low_u8x16, v128_load, v128_store,
+            };
+            // SAFETY: `h` is 8 * 16 bytes; `count` is 16 * 2 bytes (2 v128s).
+            // Each segment count is <= 32 except `h[0][0]` which may reach 248 + 8 = 256 (wraps u8
+            // only if all 256 lengths are 0 -> caught below since `n == 0` anyway!).
+            unsafe {
+                let mut lo = u16x8_extend_low_u8x16(v128_load(hp.cast()));
+                let mut hi = u16x8_extend_high_u8x16(v128_load(hp.cast()));
+                for s in 1..8 {
+                    let v = v128_load(hp.add(16 * s).cast());
+                    lo = i16x8_add(lo, u16x8_extend_low_u8x16(v));
+                    hi = i16x8_add(hi, u16x8_extend_high_u8x16(v));
+                }
+                v128_store(count.as_mut_ptr().cast(), lo);
+                v128_store(count.as_mut_ptr().add(8).cast(), hi);
             }
         }
-        // The symbols past the segments have length 0.
-        h[0][0] += (256 - 8 * q) as u8;
-        let mut count = [0u16; MAX_CODE_LEN + 1];
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
+        {
+            for ln in 0..16 {
+                count[ln] = (u16::from(h[0][ln])
+                    + u16::from(h[1][ln])
+                    + u16::from(h[2][ln])
+                    + u16::from(h[3][ln])
+                    + u16::from(h[4][ln])
+                    + u16::from(h[5][ln])
+                    + u16::from(h[6][ln])
+                    + u16::from(h[7][ln])) as u16;
+            }
+        }
         let mut base = [0u8; 16]; // first item of each length
         let (mut n, mut kraft) = (0usize, 0usize);
         for ln in 1..=MAX_CODE_LEN {
-            let c = usize::from(h[0][ln])
-                + usize::from(h[1][ln])
-                + usize::from(h[2][ln])
-                + usize::from(h[3][ln])
-                + usize::from(h[4][ln])
-                + usize::from(h[5][ln])
-                + usize::from(h[6][ln])
-                + usize::from(h[7][ln]);
+            let c = usize::from(count[ln]);
             base[ln] = n as u8;
-            count[ln] = c as u16;
             n += c;
             kraft += c << (MAX_CODE_LEN - ln);
         }
-        let zeros = usize::from(h[0][0])
-            + usize::from(h[1][0])
-            + usize::from(h[2][0])
-            + usize::from(h[3][0])
-            + usize::from(h[4][0])
-            + usize::from(h[5][0])
-            + usize::from(h[6][0])
-            + usize::from(h[7][0]);
-        if n + zeros != 256 {
+        if count[12] | count[13] | count[14] | count[15] != 0 {
             return Err(ERR_CODE_LEN); // lengths 12..15
         }
         if n == 0 {
@@ -307,10 +334,13 @@ impl Table {
             }
             // Find the lone used symbol without building `cur`/`items`.
             let mut s = 0u8;
-            for (i, &v) in l[..8 * q].iter().enumerate() {
-                if v != 0 {
-                    s = i as u8;
-                    break;
+            // SAFETY: 8 * q <= 256 = l.len().
+            unsafe {
+                for i in 0..8 * q {
+                    if *lp.add(i) != 0 {
+                        s = i as u8;
+                        break;
+                    }
                 }
             }
             if build_s2r {
@@ -337,59 +367,72 @@ impl Table {
         // Cursors into items: per length in ascending symbol order, unused symbols last.
         // Segment k's cursors are base plus the counts of segments 0..k-1, added bytewise.
         let mut cur: MaybeUninit<[[u8; 16]; 8]> = MaybeUninit::uninit();
-        let (mut b0, mut b1, mut z) = (load64(&base, 0), load64(&base, 8), n as u8);
+        let cp = cur.as_mut_ptr().cast::<u8>();
         // SAFETY: every byte of cur[0..8] is written before cur is read below.
-        let cur: &mut [[u8; 16]; 8] = unsafe {
-            let cp = cur.as_mut_ptr().cast::<[u8; 16]>();
-            for (k, hk) in h.iter().enumerate() {
-                let c = &mut *cp.add(k);
-                store64(c, 0, b0);
-                store64(c, 8, b1);
-                c[0] = z;
-                z = z.wrapping_add(hk[0]);
-                b0 = b0.wrapping_add(load64(hk, 0));
-                b1 = b1.wrapping_add(load64(hk, 8));
+        unsafe {
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+            {
+                use core::arch::wasm32::{i8x16_add, v128_load, v128_store};
+                base[0] = n as u8;
+                let mut b = v128_load(base.as_ptr().cast());
+                for k in 0..8 {
+                    v128_store(cp.add(16 * k).cast(), b);
+                    b = i8x16_add(b, v128_load(hp.add(16 * k).cast()));
+                }
             }
-            cur.assume_init_mut()
-        };
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
+            {
+                let (mut b0, mut b1, mut z) = (load64(&base, 0), load64(&base, 8), n as u8);
+                let c16 = cur.as_mut_ptr().cast::<[u8; 16]>();
+                for (k, hk) in h.iter().enumerate() {
+                    let c = &mut *c16.add(k);
+                    store64(c, 0, b0);
+                    store64(c, 8, b1);
+                    c[0] = z;
+                    z = z.wrapping_add(hk[0]);
+                    b0 = b0.wrapping_add(load64(hk, 0));
+                    b1 = b1.wrapping_add(load64(hk, 8));
+                }
+            }
+        }
         let mut items: [MaybeUninit<u8>; 256] = [MaybeUninit::uninit(); 256];
         let ip = items.as_mut_ptr().cast::<u8>();
-        // SAFETY: 8 * q <= 256, and every cursor byte is < 256 so ip.add(pa) is in bounds.
-        // Every slot in items[..n] is written by the n used symbols.
+        // SAFETY: 8 * q <= 256, every cursor index is masked `& 15` (< 128), and every cursor byte
+        // is < 256 so `ip.add(pa)` is in bounds. Every slot in items[..n] is written.
         unsafe {
             let (p0, p1, p2, p3) = (lp, lp.add(q), lp.add(2 * q), lp.add(3 * q));
             let (p4, p5, p6, p7) = (lp.add(4 * q), lp.add(5 * q), lp.add(6 * q), lp.add(7 * q));
             for i in 0..q {
                 let (a, b, c, d) = (
                     usize::from(*p0.add(i) & 15),
-                    usize::from(*p1.add(i) & 15),
-                    usize::from(*p2.add(i) & 15),
-                    usize::from(*p3.add(i) & 15),
+                    16 + usize::from(*p1.add(i) & 15),
+                    32 + usize::from(*p2.add(i) & 15),
+                    48 + usize::from(*p3.add(i) & 15),
                 );
-                let (pa, pb, pc, pd) = (cur[0][a], cur[1][b], cur[2][c], cur[3][d]);
+                let (pa, pb, pc, pd) = (*cp.add(a), *cp.add(b), *cp.add(c), *cp.add(d));
                 *ip.add(usize::from(pa)) = i as u8;
                 *ip.add(usize::from(pb)) = (q + i) as u8;
                 *ip.add(usize::from(pc)) = (2 * q + i) as u8;
                 *ip.add(usize::from(pd)) = (3 * q + i) as u8;
-                cur[0][a] = pa.wrapping_add(1);
-                cur[1][b] = pb.wrapping_add(1);
-                cur[2][c] = pc.wrapping_add(1);
-                cur[3][d] = pd.wrapping_add(1);
+                *cp.add(a) = pa.wrapping_add(1);
+                *cp.add(b) = pb.wrapping_add(1);
+                *cp.add(c) = pc.wrapping_add(1);
+                *cp.add(d) = pd.wrapping_add(1);
                 let (a, b, c, d) = (
-                    usize::from(*p4.add(i) & 15),
-                    usize::from(*p5.add(i) & 15),
-                    usize::from(*p6.add(i) & 15),
-                    usize::from(*p7.add(i) & 15),
+                    64 + usize::from(*p4.add(i) & 15),
+                    80 + usize::from(*p5.add(i) & 15),
+                    96 + usize::from(*p6.add(i) & 15),
+                    112 + usize::from(*p7.add(i) & 15),
                 );
-                let (pa, pb, pc, pd) = (cur[4][a], cur[5][b], cur[6][c], cur[7][d]);
+                let (pa, pb, pc, pd) = (*cp.add(a), *cp.add(b), *cp.add(c), *cp.add(d));
                 *ip.add(usize::from(pa)) = (4 * q + i) as u8;
                 *ip.add(usize::from(pb)) = (5 * q + i) as u8;
                 *ip.add(usize::from(pc)) = (6 * q + i) as u8;
                 *ip.add(usize::from(pd)) = (7 * q + i) as u8;
-                cur[4][a] = pa.wrapping_add(1);
-                cur[5][b] = pb.wrapping_add(1);
-                cur[6][c] = pc.wrapping_add(1);
-                cur[7][d] = pd.wrapping_add(1);
+                *cp.add(a) = pa.wrapping_add(1);
+                *cp.add(b) = pb.wrapping_add(1);
+                *cp.add(c) = pc.wrapping_add(1);
+                *cp.add(d) = pd.wrapping_add(1);
             }
         }
         // SAFETY: items[..n] was initialized by the n used symbols above.
@@ -426,14 +469,18 @@ impl Table {
         let chunks: &mut [Chunk] =
             unsafe { core::slice::from_raw_parts_mut(chunks.as_mut_ptr().cast(), nc) };
         // Stable sort by depth; generation order is already nearly sorted.
-        for i in 1..nc {
-            let x = chunks[i];
-            let mut j = i;
-            while j > 0 && chunks[j - 1].depth > x.depth {
-                chunks[j] = chunks[j - 1];
-                j -= 1;
+        let chp = chunks.as_mut_ptr();
+        // SAFETY: `i < nc` and `j <= i < nc`, so every `chp.add(...)` is in bounds.
+        unsafe {
+            for i in 1..nc {
+                let x = *chp.add(i);
+                let mut j = i;
+                while j > 0 && (*chp.add(j - 1)).depth > x.depth {
+                    *chp.add(j) = *chp.add(j - 1);
+                    j -= 1;
+                }
+                *chp.add(j) = x;
             }
-            chunks[j] = x;
         }
 
         // C dc_gen as a loop: a pre-order walk over the depth-sorted chunks, where each

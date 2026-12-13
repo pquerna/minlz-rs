@@ -20,13 +20,16 @@ use core::cell::Cell;
 use super::exec::{Tier, exec_exact, load64};
 use super::{
     CLASS_LENS, CODE_BYTES, CODE_LENS, CURRENT, DELTA, DELTA_LENS, ESC, LAYOUTS, LITS, LL,
-    MAX_CHUNK, MAX_CHUNKS, MAX_LEN, MAX_LIT_BLOCKS, OFF_TAB, OFFC, PAD, SLACK, STORED,
-    TABLE_CACHE_SLOTS, TOK, hash_table_key, rvarint,
+    MAX_CHUNK, MAX_CHUNKS, MAX_LEN, MAX_LIT_BLOCKS, OFF_TAB, OFFC, PAD, SLACK, STORED, TOK,
+    hash_table_key, rvarint,
 };
 use crate::Error;
 use crate::block::format::get_uvarint;
 use crate::pivco;
 use crate::xxh3::Hasher;
+
+/// Per-stream direct-mapped decoder table cache slots (power of two).
+const DEC_CACHE_SLOTS: usize = 128;
 
 #[derive(Clone)]
 struct TableSlot {
@@ -48,10 +51,10 @@ impl Default for TableSlot {
 /// The pivco decoder and the current table of each stream: what reading an entry needs.
 pub(super) struct Tables {
     pv: pivco::Decoder,
-    /// Flat per-stream direct-mapped cache `(LITS + 1) * TABLE_CACHE_SLOTS`, allocated directly
+    /// Flat per-stream direct-mapped cache `(LITS + 1) * DEC_CACHE_SLOTS`, allocated directly
     /// on the heap via `vec!` so it never touches the thread stack.
     cache: Box<[TableSlot]>,
-    /// Active cache index into `cache` for each stream (`k * TABLE_CACHE_SLOTS + slot`).
+    /// Active cache index into `cache` for each stream (`k * DEC_CACHE_SLOTS + slot`).
     cur: [usize; LITS + 1],
     have: [bool; LITS + 1],
 }
@@ -60,8 +63,8 @@ impl Default for Tables {
     fn default() -> Self {
         Tables {
             pv: pivco::Decoder::default(),
-            cache: vec![TableSlot::default(); (LITS + 1) * TABLE_CACHE_SLOTS].into_boxed_slice(),
-            cur: core::array::from_fn(|k| k * TABLE_CACHE_SLOTS),
+            cache: vec![TableSlot::default(); (LITS + 1) * DEC_CACHE_SLOTS].into_boxed_slice(),
+            cur: core::array::from_fn(|k| k * DEC_CACHE_SLOTS),
             have: [false; LITS + 1],
         }
     }
@@ -499,7 +502,7 @@ impl Tables {
         let raw = b.get(..n)?;
         // Fast path: direct-mapped per-stream cache hit skips nibble unpacking, layout expansion,
         // validation, Table::build, and any table copy.
-        let slot_idx = k * TABLE_CACHE_SLOTS + hash_table_key(mode, raw);
+        let slot_idx = k * DEC_CACHE_SLOTS + (hash_table_key(mode, raw) & (DEC_CACHE_SLOTS - 1));
         let slot = &mut self.cache[slot_idx];
         if slot.mode == mode as u8 && slot.tab.valid() && slot.raw[..n] == *raw {
             self.cur[k] = slot_idx;
