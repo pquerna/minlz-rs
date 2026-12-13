@@ -26,6 +26,34 @@ pub(super) struct Leaf {
     pub(super) sym: u8,
 }
 
+/// Zeroes 256 bytes at `p` without calling C++ `wasm_memory_fill` on wasm32+simd128.
+///
+/// # Safety
+/// `p` must be valid for writes of 256 bytes.
+#[inline(always)]
+unsafe fn zero_256_ptr(p: *mut u8) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        use core::arch::wasm32::{i8x16_splat, v128_store};
+        let z = i8x16_splat(0);
+        // SAFETY: caller guarantees `p` is valid for writes of 256 bytes.
+        unsafe {
+            let mut off = 0usize;
+            while off < 256 {
+                v128_store(p.add(off).cast(), z);
+                off += 16;
+            }
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
+    {
+        // SAFETY: caller guarantees `p` is valid for writes of 256 bytes.
+        unsafe {
+            core::ptr::write_bytes(p, 0, 256);
+        }
+    }
+}
+
 /// Sets `lens` to the Huffman code lengths of `hist`, the counts of symbols 0 to
 /// hist.len()-1, at most 256, limited to [`MAX_CODE_LEN`].
 ///
@@ -34,7 +62,10 @@ pub(super) struct Leaf {
 /// array when the unlimited Huffman tree is deeper than 63, where these are still a
 /// complete code.
 pub fn build_lengths(hist: &[u64], lens: &mut [u8; 256]) -> bool {
-    *lens = [0; 256];
+    // SAFETY: `lens` is a valid 256-byte buffer.
+    unsafe {
+        zero_256_ptr(lens.as_mut_ptr());
+    }
     let mut leaves: [MaybeUninit<u32>; 256] = [MaybeUninit::uninit(); 256];
     let mut used: [MaybeUninit<u8>; 256] = [MaybeUninit::uninit(); 256];
     let mut n = 0usize;
@@ -205,20 +236,54 @@ fn sort_leaves_u32(l: &mut [u32], bits: u32) {
         return;
     }
     let npass = (32 - bits.leading_zeros() as usize).div_ceil(8);
-    let mut cnt = [[0u8; 256]; 3];
-    for &x in l.iter() {
-        for (p, c) in cnt[..npass].iter_mut().enumerate() {
-            let b = &mut c[usize::from((x >> (8 * p + 8)) as u8)];
-            *b = b.wrapping_add(1);
+    let mut cnt_u: [MaybeUninit<[u8; 256]>; 3] = [const { MaybeUninit::uninit() }; 3];
+    // SAFETY: `npass <= 3` because caller ensures `bits < 1 << 23`; each plane in `0..npass`
+    // is zeroed via `zero_256_ptr` before converting to `&mut [[u8; 256]]`.
+    let cnt = unsafe {
+        for plane in &mut cnt_u[..npass] {
+            zero_256_ptr(plane.as_mut_ptr().cast::<u8>());
+        }
+        core::slice::from_raw_parts_mut(cnt_u.as_mut_ptr().cast::<[u8; 256]>(), npass)
+    };
+    match npass {
+        1 => {
+            let c0 = &mut cnt[0];
+            for &x in l.iter() {
+                let b = &mut c0[((x >> 8) & 0xff) as usize];
+                *b = b.wrapping_add(1);
+            }
+        }
+        2 => {
+            let (c0, rest) = cnt.split_at_mut(1);
+            let (c0, c1) = (&mut c0[0], &mut rest[0]);
+            for &x in l.iter() {
+                let b0 = &mut c0[((x >> 8) & 0xff) as usize];
+                *b0 = b0.wrapping_add(1);
+                let b1 = &mut c1[((x >> 16) & 0xff) as usize];
+                *b1 = b1.wrapping_add(1);
+            }
+        }
+        _ => {
+            let (c0, rest) = cnt.split_at_mut(1);
+            let (c1, rest) = rest.split_at_mut(1);
+            let (c0, c1, c2) = (&mut c0[0], &mut c1[0], &mut rest[0]);
+            for &x in l.iter() {
+                let b0 = &mut c0[((x >> 8) & 0xff) as usize];
+                *b0 = b0.wrapping_add(1);
+                let b1 = &mut c1[((x >> 16) & 0xff) as usize];
+                *b1 = b1.wrapping_add(1);
+                let b2 = &mut c2[(x >> 24) as usize];
+                *b2 = b2.wrapping_add(1);
+            }
         }
     }
     let mut tmp: [MaybeUninit<u32>; 256] = [MaybeUninit::uninit(); 256];
+    let mut pos_u: [MaybeUninit<u16>; 256] = [MaybeUninit::uninit(); 256];
     let mut in_tmp = false;
-    for (p, cp) in cnt[..npass].iter().enumerate() {
-        let mut pos = [0u16; 256];
+    for (p, cp) in cnt.iter().enumerate() {
         let (mut sum, mut dom, mut dom_count) = (0u16, 0u8, 0u8);
         for (k, &c) in cp.iter().enumerate() {
-            pos[k] = sum;
+            pos_u[k].write(sum);
             sum += u16::from(c);
             if c > dom_count {
                 (dom, dom_count) = (k as u8, c);
@@ -228,16 +293,19 @@ fn sort_leaves_u32(l: &mut [u32], bits: u32) {
         if usize::from(dom_count) == len || sum == 0 {
             continue;
         }
+        // SAFETY: all 256 entries of `pos_u` were just initialized above.
+        let pos = unsafe { &mut *pos_u.as_mut_ptr().cast::<[u16; 256]>() };
         let sh = 8 * p + 8;
         if !in_tmp {
-            scatter_u32(l, &mut tmp[..len], &mut pos, sh, dom, dom_count, len);
+            scatter_u32(l, &mut tmp[..len], pos, sh, dom, dom_count, len);
         } else {
             // SAFETY: tmp[..len] was fully initialized by the preceding scatter into tmp.
             let src = unsafe { core::slice::from_raw_parts(tmp.as_ptr().cast::<u32>(), len) };
             // SAFETY: l has the same layout as [MaybeUninit<u32>].
-            let dst =
-                unsafe { core::slice::from_raw_parts_mut(l.as_mut_ptr().cast::<MaybeUninit<u32>>(), len) };
-            scatter_u32(src, dst, &mut pos, sh, dom, dom_count, len);
+            let dst = unsafe {
+                core::slice::from_raw_parts_mut(l.as_mut_ptr().cast::<MaybeUninit<u32>>(), len)
+            };
+            scatter_u32(src, dst, pos, sh, dom, dom_count, len);
         }
         in_tmp = !in_tmp;
     }
@@ -258,24 +326,30 @@ fn scatter_u32(
     dom_count: u8,
     len: usize,
 ) {
-    if usize::from(dom_count) >= len / 2 {
-        let mut d = pos[usize::from(dom)];
-        for &x in src {
-            let k = (x >> sh) as u8;
-            if k == dom {
-                dst[usize::from(d)].write(x);
-                d += 1;
-            } else {
-                let pk = &mut pos[usize::from(k)];
-                dst[usize::from(*pk)].write(x);
+    debug_assert_eq!(src.len(), len);
+    debug_assert_eq!(dst.len(), len);
+    // SAFETY: caller verified `sum == len` (no bin wrapped to 0) and `pos` is the exclusive
+    // prefix sum of bin counts for `src`, so every written cursor is strictly `< len == dst.len()`.
+    unsafe {
+        if usize::from(dom_count) >= len / 2 {
+            let mut d = pos[usize::from(dom)];
+            for &x in src {
+                let k = (x >> sh) as u8;
+                if k == dom {
+                    dst.get_unchecked_mut(usize::from(d)).write(x);
+                    d += 1;
+                } else {
+                    let pk = &mut pos[usize::from(k)];
+                    dst.get_unchecked_mut(usize::from(*pk)).write(x);
+                    *pk += 1;
+                }
+            }
+        } else {
+            for &x in src {
+                let pk = &mut pos[usize::from((x >> sh) as u8)];
+                dst.get_unchecked_mut(usize::from(*pk)).write(x);
                 *pk += 1;
             }
-        }
-    } else {
-        for &x in src {
-            let pk = &mut pos[usize::from((x >> sh) as u8)];
-            dst[usize::from(*pk)].write(x);
-            *pk += 1;
         }
     }
 }

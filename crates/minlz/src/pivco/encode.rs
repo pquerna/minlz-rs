@@ -106,8 +106,33 @@ impl Encoder {
 
     /// Sets `hist[..syms]` to the byte counts of `src` (whose values must be `< syms`).
     /// Avoids pre-zeroing `hist[..syms]` and skips merging `syms..256` on the common `u16` path.
+    #[inline(never)]
     pub(crate) fn histogram_set(&mut self, hist: &mut [u64; 256], src: &[u8], syms: usize) {
+        #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+        if src.len() <= u16::MAX as usize {
+            if syms <= 64 && src.len() >= 128 {
+                histogram_set_u16::<64>(hist, src, syms);
+                return;
+            }
+            if src.len() >= 384 {
+                histogram_set_u16::<256>(hist, src, syms);
+                return;
+            }
+            hist[..syms].fill(0);
+            let (chunks, rest) = src.as_chunks::<4>();
+            for s in chunks {
+                hist[usize::from(s[0])] += 1;
+                hist[usize::from(s[1])] += 1;
+                hist[usize::from(s[2])] += 1;
+                hist[usize::from(s[3])] += 1;
+            }
+            for &b in rest {
+                hist[usize::from(b)] += 1;
+            }
+            return;
+        }
         self.setup();
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
         if !self.tier.hist_uses_scratch() && src.len() <= u16::MAX as usize {
             if syms <= 64 && src.len() >= 128 {
                 histogram_set_u16::<64>(hist, src, syms);
@@ -172,6 +197,7 @@ impl Encoder {
     /// Like [`Encoder::encode`], when the caller has already verified via [`Table::block_size`]
     /// that `t` is valid, `1 <= src.len() <= MAX_BLOCK_SIZE`, and every byte of `src` is `< syms`
     /// and has a code in `t`. Skips the per-byte `max` check during gather on wasm/generic.
+    #[inline(never)]
     pub(crate) fn encode_checked(&mut self, dst: &mut [u8], src: &[u8], t: &Table, syms: usize) {
         let n = src.len();
         debug_assert!(n > 0 && n <= MAX_BLOCK_SIZE && t.valid());

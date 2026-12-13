@@ -133,14 +133,17 @@ fn merge_cc16(m: u16, pv: v128, diff: v128, bits: v128) -> v128 {
 /// The inverse of `vert_pack` for SIMD128 lanes: 16 code fields of `d` bits per lane are cut
 /// out of the `d` columns with compile-time constant shifts and mapped through `lut` with a
 /// zeroing `i8x16_swizzle` cascade (wasm `i8x16.swizzle` zeroes any lane with index >= 16).
-fn vert_unpack<const LN: usize>(out: &mut [u8], src: &[u8], d: u8, lut: &[u8]) {
+/// Non-generic in `ln` (`64` for V512 or `16` for V128) so LLVM emits one dispatcher instead of
+/// duplicating `vert_unpack_d::<2..=5>` twice (~11 KB code savings).
+#[inline(never)]
+fn vert_unpack_ln(out: &mut [u8], src: &[u8], d: u8, lut: &[u8], ln: usize) {
     match d {
-        2 => vert_unpack_d::<2>(out, src, lut, LN),
-        3 => vert_unpack_d::<3>(out, src, lut, LN),
-        4 => vert_unpack_d::<4>(out, src, lut, LN),
-        5 => vert_unpack_d::<5>(out, src, lut, LN),
-        6 => vert_unpack_d::<6>(out, src, lut, LN),
-        7 => vert_unpack_d::<7>(out, src, lut, LN),
+        2 => vert_unpack_d::<2>(out, src, lut, ln),
+        3 => vert_unpack_d::<3>(out, src, lut, ln),
+        4 => vert_unpack_d::<4>(out, src, lut, ln),
+        5 => vert_unpack_d::<5>(out, src, lut, ln),
+        6 => vert_unpack_d::<6>(out, src, lut, ln),
+        7 => vert_unpack_d::<7>(out, src, lut, ln),
         _ => unreachable!(),
     }
 }
@@ -148,6 +151,9 @@ fn vert_unpack<const LN: usize>(out: &mut [u8], src: &[u8], d: u8, lut: &[u8]) {
 /// Const-`D` vertical unpacker; `ln` is 64 (V512) or 16 (V128), keeping 6 monomorphizations
 /// instead of 12 while fully unrolling all shifts and LUT rows for depth `D`.
 fn vert_unpack_d<const D: usize>(out: &mut [u8], src: &[u8], lut: &[u8], ln: usize) {
+    debug_assert!(ln == 64 || ln == 16);
+    debug_assert_eq!(out.len() % (8 * ln), 0);
+    debug_assert_eq!(src.len(), (out.len() / 8) * D);
     let mask = u8x16_splat(((1u32 << D) - 1) as u8);
     let s16 = u8x16_splat(16);
     let rows = if D <= 4 { 1 } else { 1usize << (D - 4) };
@@ -155,49 +161,56 @@ fn vert_unpack_d<const D: usize>(out: &mut [u8], src: &[u8], lut: &[u8], ln: usi
     // SAFETY: lut holds 2^D <= 128 bytes at a first rank of the padded R2S table (R2S_LEN pads
     // 64 bytes past rank 255, so even D < 4 has 16 readable bytes).
     let tab0 = unsafe { ld16(lutp) };
-    for (o, blk) in out.chunks_exact_mut(8 * ln).zip(src.chunks_exact(ln * D)) {
-        let (op, bp) = (o.as_mut_ptr(), blk.as_ptr());
-        for q in (0..ln).step_by(16) {
-            let mut cols = [i8x16_splat(0); 8];
-            for (j, col) in cols[..D].iter_mut().enumerate() {
-                // SAFETY: the block holds ln*D bytes, and j*ln + q + 16 <= ln*D.
-                *col = unsafe { ld16(bp.add(j * ln + q)) };
-            }
-            for s in 0..8 {
-                let bit = s * D;
-                let b0 = bit >> 3;
-                let r0 = (bit & 7) as u32;
-                let code = if r0 == 0 {
-                    v128_and(cols[b0], mask)
-                } else if r0 + (D as u32) == 8 {
-                    u8x16_shr(cols[b0], r0)
-                } else if r0 + (D as u32) < 8 {
-                    // u16x8_shr leaks upper byte bits into bits >= 8-r0 > D, which `mask` clears,
-                    // avoiding u8x16_shr's extra byte-shift mask on x86-64 V8.
-                    v128_and(u16x8_shr(cols[b0], r0), mask)
-                } else {
-                    let lo_mask = ((1u32 << (8 - r0)) - 1) as u8;
-                    let hi_mask = (((1u32 << D) - 1) as u8) & !lo_mask;
-                    let lo = v128_and(u16x8_shr(cols[b0], r0), u8x16_splat(lo_mask));
-                    let hi = v128_and(i16x8_shl(cols[b0 + 1], 8 - r0), u8x16_splat(hi_mask));
-                    v128_or(lo, hi)
-                };
-                // wasm i8x16_swizzle yields 0 whenever the unsigned lane index is >= 16, so
-                // subtracting 16 per row partitions codes in 0..128 with zero branches or masks.
-                // Load rows 1..rows on demand from lut (hot in L1D) to keep cols[] in XMM regs.
-                let mut sym = i8x16_swizzle(tab0, code);
-                if D > 4 {
-                    let mut c = code;
-                    for row in 1..rows {
-                        c = i8x16_sub(c, s16);
-                        // SAFETY: 16 * row < 2^D <= 128 inside padded R2S table.
-                        let t = unsafe { ld16(lutp.add(16 * row)) };
-                        sym = v128_or(sym, i8x16_swizzle(t, c));
-                    }
+    let (mut op, mut bp) = (out.as_mut_ptr(), src.as_ptr());
+    let stride_out = 8 * ln;
+    let stride_in = ln * D;
+    // SAFETY: `out.len()` is a multiple of `8 * ln` and `src.len() == (out.len() / 8) * D`.
+    unsafe {
+        let end = op.add(out.len());
+        while op < end {
+            let mut q = 0usize;
+            while q < ln {
+                let mut cols = [i8x16_splat(0); 8];
+                for (j, col) in cols[..D].iter_mut().enumerate() {
+                    *col = ld16(bp.add(j * ln + q));
                 }
-                // SAFETY: out holds 8*ln bytes and s*ln + q + 16 <= 8*ln.
-                unsafe { st16(op.add(s * ln + q), sym) };
+                for s in 0..8 {
+                    let bit = s * D;
+                    let b0 = bit >> 3;
+                    let r0 = (bit & 7) as u32;
+                    let code = if r0 == 0 {
+                        v128_and(cols[b0], mask)
+                    } else if r0 + (D as u32) == 8 {
+                        u8x16_shr(cols[b0], r0)
+                    } else if r0 + (D as u32) < 8 {
+                        // u16x8_shr leaks upper byte bits into bits >= 8-r0 > D, which `mask` clears,
+                        // avoiding u8x16_shr's extra byte-shift mask on x86-64 V8.
+                        v128_and(u16x8_shr(cols[b0], r0), mask)
+                    } else {
+                        let lo_mask = ((1u32 << (8 - r0)) - 1) as u8;
+                        let hi_mask = (((1u32 << D) - 1) as u8) & !lo_mask;
+                        let lo = v128_and(u16x8_shr(cols[b0], r0), u8x16_splat(lo_mask));
+                        let hi = v128_and(i16x8_shl(cols[b0 + 1], 8 - r0), u8x16_splat(hi_mask));
+                        v128_or(lo, hi)
+                    };
+                    // wasm i8x16_swizzle yields 0 whenever the unsigned lane index is >= 16, so
+                    // subtracting 16 per row partitions codes in 0..128 with zero branches or masks.
+                    // Load rows 1..rows on demand from lut (hot in L1D) to keep cols[] in XMM regs.
+                    let mut sym = i8x16_swizzle(tab0, code);
+                    if D > 4 {
+                        let mut c = code;
+                        for row in 1..rows {
+                            c = i8x16_sub(c, s16);
+                            let t = ld16(lutp.add(16 * row));
+                            sym = v128_or(sym, i8x16_swizzle(t, c));
+                        }
+                    }
+                    st16(op.add(s * ln + q), sym);
+                }
+                q += 16;
             }
+            op = op.add(stride_out);
+            bp = bp.add(stride_in);
         }
     }
 }
@@ -656,7 +669,7 @@ impl Kernels for Merge {
     }
 
     fn vert_unpack<const LN: usize>(out: &mut [u8], src: &[u8], d: u8, lut: &[u8]) {
-        vert_unpack::<LN>(out, src, d, lut)
+        vert_unpack_ln(out, src, d, lut, LN)
     }
 
     fn nat_unpack(out: &mut [u8], src: &[u8], d: u8, lut: &[u8]) {
@@ -844,22 +857,24 @@ impl DirectDec<'_> {
                 let mut op = o_ptr;
                 if n512 != 0 {
                     let nb = (n512 * du) >> 3;
-                    vert_unpack::<64>(
+                    vert_unpack_ln(
                         core::slice::from_raw_parts_mut(op, n512),
                         self.input.get_unchecked(bm..bm + nb),
                         d,
                         lut,
+                        64,
                     );
                     bm += nb;
                     op = op.add(n512);
                 }
                 if n128 != 0 {
                     let nb = (n128 * du) >> 3;
-                    vert_unpack::<16>(
+                    vert_unpack_ln(
                         core::slice::from_raw_parts_mut(op, n128),
                         self.input.get_unchecked(bm..bm + nb),
                         d,
                         lut,
+                        16,
                     );
                     bm += nb;
                     op = op.add(n128);

@@ -15,11 +15,11 @@
 use super::encode::SCRATCH_ALIGN;
 use super::kernel::{
     ARENA_SLACK, FLAG_DST, KIND_BOTH, KIND_FLAT, KIND_LEAF_LEFT, OP_CC, OP_COPY, OP_CV, OP_V512,
-    OP_VV, Op, Program, Rec, Tier, load64, vert_split,
+    OP_VV, Op, Program, R2S_LEN, Rec, Tier, load64, vert_split,
 };
 use super::{
-    ERR_GEOMETRY, ERR_MERGE, ERR_PADDING, ERR_SINGLE, ERR_SPLIT, ERR_TRAILING, ERR_TRUNCATED,
-    Error, MAX_BLOCK_SIZE, Table,
+    DecodeTable, ERR_GEOMETRY, ERR_MERGE, ERR_PADDING, ERR_SINGLE, ERR_SPLIT, ERR_TRAILING,
+    ERR_TRUNCATED, Error, MAX_BLOCK_SIZE, Table,
 };
 
 /// Holds the children of any block: with K_right <= K checked, upstream's placement keeps
@@ -89,12 +89,37 @@ impl Decoder {
     /// exactly a block of dst.len() symbols as [`Encoder::encode`](super::Encoder::encode)
     /// writes it. On error, `dst` holds unspecified bytes.
     pub fn decode(&mut self, dst: &mut [u8], src: &[u8], t: &Table) -> Result<(), Error> {
+        if !t.valid() {
+            return Err(Error::InvalidTable);
+        }
+        self.decode_parts(dst, src, &t.sched, &t.r2s)
+    }
+
+    /// Like [`Decoder::decode`], taking a decode-only [`DecodeTable`].
+    #[inline]
+    pub(crate) fn decode_slim(
+        &mut self,
+        dst: &mut [u8],
+        src: &[u8],
+        t: &DecodeTable,
+    ) -> Result<(), Error> {
+        if !t.valid() {
+            return Err(Error::InvalidTable);
+        }
+        self.decode_parts(dst, src, &t.sched, &t.r2s)
+    }
+
+    #[inline(always)]
+    fn decode_parts(
+        &mut self,
+        dst: &mut [u8],
+        src: &[u8],
+        sched: &[Rec; 255],
+        r2s: &[u8; R2S_LEN],
+    ) -> Result<(), Error> {
         let n = dst.len();
         if n == 0 || n > MAX_BLOCK_SIZE {
             return Err(Error::BlockSize);
-        }
-        if !t.valid() {
-            return Err(Error::InvalidTable);
         }
         self.setup();
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
@@ -106,15 +131,15 @@ impl Decoder {
                 .min(SCRATCH_ALIGN);
             #[cfg(any(test, fuzzing))]
             RAN.set(Some(self.tier));
-            // SAFETY: `t.valid()` holds, `1 <= n <= MAX_BLOCK_SIZE`, and `arena[off..off+ARENA_SIZE]`
-            // holds `2 * MAX_BLOCK_SIZE + ARENA_SLACK`.
+            // SAFETY: caller verified table validity, `1 <= n <= MAX_BLOCK_SIZE`, and
+            // `arena[off..off+ARENA_SIZE]` holds `2 * MAX_BLOCK_SIZE + ARENA_SLACK`.
             let err = unsafe {
                 super::kernel::wasm::decode_direct(
                     dst,
                     src,
                     &mut self.arena[off..off + ARENA_SIZE],
-                    &t.sched,
-                    &t.r2s,
+                    sched,
+                    r2s,
                 )
             };
             return if err == 0 {
@@ -124,7 +149,8 @@ impl Decoder {
             };
         }
         let mut pl = Planner {
-            t,
+            sched,
+            r2s,
             input: src,
             ops: &mut self.ops,
             nops: 0,
@@ -148,12 +174,12 @@ impl Decoder {
             input: src,
             arena: &mut self.arena[off..off + ARENA_SIZE],
             dst,
-            r2s: Some(&t.r2s),
+            r2s: Some(r2s),
         };
         #[cfg(any(test, fuzzing))]
         RAN.set(Some(self.tier));
         // SAFETY: Planner just built p.ops from a validated Table and verified every input slice,
-        // padding bit, kr <= k, and layout split against src, dst, arena, and t.r2s.
+        // padding bit, kr <= k, and layout split against src, dst, arena, and r2s.
         unsafe { self.tier.exec_planned(&mut p) }.map_err(|_| ERR_MERGE)
     }
 }
@@ -187,7 +213,8 @@ fn plan_err(code: u8) -> Error {
 /// with its buffer placement (`pivco_decode` and `codec_decode_subtree` in
 /// `src/pivco_huffman_codec.c`). All ops run once the whole block is parsed.
 struct Planner<'a> {
-    t: &'a Table,
+    sched: &'a [Rec; 255],
+    r2s: &'a [u8; R2S_LEN],
     /// The block.
     input: &'a [u8],
     ops: &'a mut [Op],
@@ -209,7 +236,7 @@ impl<'a> Planner<'a> {
         // and every `r.param: u8` satisfies `param + 1 < 320 = R2S_LEN`. All `input`/`ops`
         // accesses below are preceded by explicit bounds checks returning `PE_*`.
         unsafe {
-            let r = *self.t.sched.get_unchecked(rec);
+            let r = *self.sched.get_unchecked(rec);
             let root = fl != 0;
             let kind = r.kind();
             if kind == KIND_FLAT {
@@ -228,8 +255,8 @@ impl<'a> Planner<'a> {
                 }
                 let idx = usize::from(r.param);
                 let (p, q) = (
-                    *self.t.r2s.get_unchecked(idx),
-                    *self.t.r2s.get_unchecked(idx + 1),
+                    *self.r2s.get_unchecked(idx),
+                    *self.r2s.get_unchecked(idx + 1),
                 );
                 // Equal leaves mean a single-symbol table, whose bitmap upstream writes as zeros.
                 if p == q && ones(self.input.get_unchecked(at..self.pos)) != 0 {
@@ -273,7 +300,7 @@ impl<'a> Planner<'a> {
                         return e;
                     }
                 }
-                (OP_CV, *self.t.r2s.get_unchecked(usize::from(r.param)), 0, rr)
+                (OP_CV, *self.r2s.get_unchecked(usize::from(r.param)), 0, rr)
             } else {
                 // The larger child (first on the wire, ties left) decodes in place at
                 // out+ksmall, the smaller one into tmp with out as its partner.

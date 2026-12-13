@@ -21,7 +21,7 @@ use super::exec::{Tier, exec_exact, load64};
 use super::{
     CLASS_LENS, CODE_BYTES, CODE_LENS, CURRENT, DELTA, DELTA_LENS, ESC, LAYOUTS, LITS, LL,
     MAX_CHUNK, MAX_CHUNKS, MAX_LEN, MAX_LIT_BLOCKS, OFF_TAB, OFFC, PAD, SLACK, STORED, TOK,
-    hash_table_key, rvarint,
+    hash_table_key, raw_table_eq, rvarint,
 };
 use crate::Error;
 use crate::block::format::get_uvarint;
@@ -38,7 +38,9 @@ struct TableSlot {
     /// Non-zero `(k << 3) | mode` when populated; 0 when empty (valid modes are >= 2).
     tag: u8,
     raw: [u8; 128],
-    tab: pivco::Table,
+    tab: pivco::DecodeTable,
+    #[cfg(test)]
+    full: pivco::Table,
 }
 
 impl Default for TableSlot {
@@ -46,7 +48,9 @@ impl Default for TableSlot {
         TableSlot {
             tag: 0,
             raw: [0; 128],
-            tab: pivco::Table::default(),
+            tab: pivco::DecodeTable::default(),
+            #[cfg(test)]
+            full: pivco::Table::default(),
         }
     }
 }
@@ -76,7 +80,7 @@ impl Default for Tables {
 impl Tables {
     #[cfg(test)]
     pub(super) fn current(&self, k: usize) -> &pivco::Table {
-        &self.cache[self.cur[k]].tab
+        &self.cache[self.cur[k]].full
     }
 }
 
@@ -488,7 +492,7 @@ impl Tables {
             }
         }
         self.pv
-            .decode(&mut buf[..n], data, &self.cache[self.cur[k]].tab)
+            .decode_slim(&mut buf[..n], data, &self.cache[self.cur[k]].tab)
             .ok()?;
         Some((n, None))
     }
@@ -506,12 +510,14 @@ impl Tables {
         };
         let raw = b.get(..n)?;
         // Fast path: shared direct-mapped cache hit skips nibble unpacking, layout expansion,
-        // validation, Table::build, and any table copy. Protect active slots of other streams
-        // from eviction so their `CURRENT` tables remain intact within a block.
+        // validation, Table::build, and any table copy. `slot.tag != 0` iff `slot.tab.valid()`,
+        // so checking `tag` + `raw` stays within the slot's first cache line without touching
+        // `slot.tab.nsched` 1.2 KB away.
         let tag = ((k as u8) << 3) | (mode as u8);
         let mut slot_idx = hash_table_key(tag as usize, raw) & (DEC_CACHE_SLOTS - 1);
         let slot = &self.cache[slot_idx];
-        if slot.tag == tag && slot.tab.valid() && slot.raw[..n] == *raw {
+        if slot.tag == tag && raw_table_eq(&slot.raw, raw) {
+            debug_assert!(slot.tab.valid());
             self.cur[k] = slot_idx;
             self.have[k] = true;
             return Some(n);
@@ -520,7 +526,8 @@ impl Tables {
         while (0..=LITS).any(|j| j != k && self.have[j] && self.cur[j] == slot_idx) {
             slot_idx = (slot_idx + 1) & (DEC_CACHE_SLOTS - 1);
             let s = &self.cache[slot_idx];
-            if s.tag == tag && s.tab.valid() && s.raw[..n] == *raw {
+            if s.tag == tag && raw_table_eq(&s.raw, raw) {
+                debug_assert!(s.tab.valid());
                 self.cur[k] = slot_idx;
                 self.have[k] = true;
                 return Some(n);
@@ -615,9 +622,14 @@ impl Tables {
                 }
             }
         }
-        // set_lengths_simd checks single-symbol length == 1 (and skips s2r outside tests).
+        // set_lengths_simd checks single-symbol length == 1 and builds the decode-only table.
         let slot = &mut self.cache[slot_idx];
-        if slot.tab.set_lengths_simd(&lens, cfg!(test)).is_err() {
+        if slot.tab.set_lengths_simd(&lens).is_err() {
+            slot.tag = 0;
+            return None;
+        }
+        #[cfg(test)]
+        if slot.full.set_lengths_simd(&lens, true).is_err() {
             slot.tag = 0;
             return None;
         }

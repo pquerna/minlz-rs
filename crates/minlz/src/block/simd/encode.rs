@@ -23,8 +23,7 @@ use std::cell::Cell;
 use super::parse_ultra;
 use super::{
     BLOCK_TYPE, CLASS_LENS, CODE_BYTES, CODE_LENS, CURRENT, DELTA, DELTA_LENS, ESC, LAYOUTS, LITS,
-    LL, MAX_CHUNKS, MAX_LEN, MAX_LIT_BLOCKS, MIN_SAVING, OFFC, TABLE_CACHE_SLOTS, TOK,
-    hash_table_key,
+    LL, MAX_CHUNKS, MAX_LEN, MAX_LIT_BLOCKS, MIN_SAVING, OFFC, TOK, hash_table_key, raw_table_eq,
 };
 use crate::block::format::{put_uvarint, put_uvarint_at};
 use crate::block::load_store::{load8, load64};
@@ -102,10 +101,15 @@ pub(crate) struct Knobs {
     pub(crate) long_runs: bool,
 }
 
-/// A table with its code lengths and its serialized form.
+/// Shared direct-mapped encoder table cache slots across all 5 streams (power of two).
+/// Streams like LITS and TOK carry far more distinct tables than ESC/LL, so sharing a single
+/// 512-slot table keyed by `(k, mode, raw)` (~800 KB without duplicate `lens`) lifts hit rates
+/// without overflowing L2 cache.
+const ENC_CACHE_SLOTS: usize = 512;
+
+/// Candidate table lengths and serialized header (no built `pivco::Table`).
 #[derive(Clone)]
 pub(super) struct Table {
-    t: pivco::Table,
     lens: [u8; 256],
     /// CODE_LENS, CLASS_LENS or DELTA_LENS.
     mode: usize,
@@ -116,7 +120,6 @@ pub(super) struct Table {
 impl Default for Table {
     fn default() -> Self {
         Table {
-            t: pivco::Table::default(),
             lens: [0; 256],
             mode: 0,
             n: 0,
@@ -125,12 +128,35 @@ impl Default for Table {
     }
 }
 
+/// Built encoder table cache slot. `tag`, `n`, and the leading bytes of `b` sit on the first
+/// cache line so cache-hit checks touch one line; code lengths live inside `t.lens()` without
+/// duplicating a 256-byte copy.
+#[derive(Clone)]
+struct CacheEntry {
+    /// Non-zero `(k << 3) | mode` when populated; 0 when empty (valid modes are >= 2).
+    tag: u8,
+    n: u8,
+    b: [u8; 128],
+    t: pivco::Table,
+}
+
+impl Default for CacheEntry {
+    fn default() -> Self {
+        CacheEntry {
+            tag: 0,
+            n: 0,
+            b: [0; 128],
+            t: pivco::Table::default(),
+        }
+    }
+}
+
 /// What put codes with.
 pub(super) struct Coder {
     pv: pivco::Encoder,
-    /// Per-stream direct-mapped cache `(LITS + 1) * TABLE_CACHE_SLOTS` of built tables.
-    cache: Box<[Table]>,
-    /// Active cache index into `cache` for each stream.
+    /// Shared direct-mapped cache of `ENC_CACHE_SLOTS` built tables across all 5 streams.
+    cache: Box<[CacheEntry]>,
+    /// Active cache index into `cache` for each stream (`0..ENC_CACHE_SLOTS`).
     cur: [usize; LITS + 1],
     have: [bool; LITS + 1],
     tmp: [Box<Table>; 2],
@@ -183,8 +209,8 @@ impl Scratch {
             split: LitSplit::default(),
             c: Coder {
                 pv: pivco::Encoder::default(),
-                cache: vec![Table::default(); (LITS + 1) * TABLE_CACHE_SLOTS].into_boxed_slice(),
-                cur: core::array::from_fn(|k| k * TABLE_CACHE_SLOTS),
+                cache: vec![CacheEntry::default(); ENC_CACHE_SLOTS].into_boxed_slice(),
+                cur: [0; LITS + 1],
                 have: [false; LITS + 1],
                 tmp: core::array::from_fn(|_| Box::new(Table::default())),
                 hist: zeroed(),
@@ -411,7 +437,19 @@ pub(super) unsafe fn match_fwd8(src: &[u8], mut s: usize, mut candidate: usize) 
             s += 16;
             candidate += 16;
         }
+        // After the 16-byte loop, `src.len() - s < 16`, so an 8-byte step can run at most once
+        // (`if` instead of `while` stops LLVM from 4x-unrolling a dead u64 tail loop at every site).
+        if s + 8 <= src.len() {
+            // SAFETY: candidate < s and s + 8 <= src.len().
+            let diff = unsafe { load64(src, s) ^ load64(src, candidate) };
+            if diff != 0 {
+                return s + (diff.trailing_zeros() as usize >> 3);
+            }
+            s += 8;
+        }
+        return s;
     }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
     while s + 8 <= src.len() {
         // SAFETY: candidate < s and s + 8 <= src.len().
         let diff = unsafe { load64(src, s) ^ load64(src, candidate) };
@@ -1295,8 +1333,8 @@ impl Coder {
         if v.len() > block_bits / 7 && v.len() <= pivco::MAX_BLOCK_SIZE {
             self.histogram(v, syms);
             if self.have[k]
-                && take(
-                    &self.cache[self.cur[k]],
+                && take_lens(
+                    self.cache[self.cur[k]].t.lens(),
                     &self.hist,
                     syms,
                     block_bits,
@@ -1345,23 +1383,26 @@ impl Coder {
                     let tmp = &self.tmp[i];
                     (mode, n) = (tmp.mode, tmp.n);
                     let raw = &tmp.b[..n];
-                    let mut idx = k * TABLE_CACHE_SLOTS
-                        + (hash_table_key(mode, raw) & (TABLE_CACHE_SLOTS - 1));
-                    let hit = |c: &Table| {
-                        c.t.valid() && c.mode == mode && c.n == n && c.b[..n] == *raw
+                    let tag = ((k as u8) << 3) | (mode as u8);
+                    let mut idx = hash_table_key(tag as usize, raw) & (ENC_CACHE_SLOTS - 1);
+                    let hit = |c: &CacheEntry| {
+                        c.tag == tag && usize::from(c.n) == n && raw_table_eq(&c.b, raw)
                     };
                     if !hit(&self.cache[idx]) {
-                        // Never evict the currently active stream table on a hash collision,
-                        // in case `size + n >= limit` falls back to STORED below.
-                        if self.have[k] && idx == self.cur[k] {
-                            idx ^= 1;
+                        // Never evict any stream's currently active table on a hash collision,
+                        // in case `size + n >= limit` falls back to STORED below or another
+                        // stream reuses its `CURRENT` table on the next chunk.
+                        while (0..=LITS).any(|j| self.have[j] && self.cur[j] == idx) {
+                            idx = (idx + 1) & (ENC_CACHE_SLOTS - 1);
+                            if hit(&self.cache[idx]) {
+                                break;
+                            }
                         }
                         let c = &mut self.cache[idx];
                         if !hit(c) {
                             c.t.set_lengths(&tmp.lens).expect("invalid table");
-                            c.lens = tmp.lens;
-                            c.mode = mode;
-                            c.n = n;
+                            c.tag = tag;
+                            c.n = n as u8;
                             c.b[..n].copy_from_slice(raw);
                         }
                     }
@@ -1410,8 +1451,20 @@ enum Pick {
 
 /// Go's try in put: reports whether t codes the histogram h[..syms], with extra bits, in fewer
 /// bits than best_bits, which it then lowers to that.
+#[inline(always)]
 fn take(t: &Table, h: &[u64; 256], syms: usize, extra: usize, best_bits: &mut usize) -> bool {
-    match t.cost(h, syms) {
+    take_lens(&t.lens, h, syms, extra, best_bits)
+}
+
+#[inline(always)]
+fn take_lens(
+    lens: &[u8; 256],
+    h: &[u64; 256],
+    syms: usize,
+    extra: usize,
+    best_bits: &mut usize,
+) -> bool {
+    match cost_lens(lens, h, syms) {
         (n, true) if n + extra < *best_bits => {
             *best_bits = n + extra;
             true
@@ -1420,48 +1473,53 @@ fn take(t: &Table, h: &[u64; 256], syms: usize, extra: usize, best_bits: &mut us
     }
 }
 
+fn cost_lens(lens: &[u8; 256], h: &[u64; 256], syms: usize) -> (usize, bool) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        debug_assert!(syms <= 256);
+        // Every histogram count in MinLZ SIMD blocks fits in u32 (block <= 8 MB), and
+        // total bits (<= 8 MB * 12) fits comfortably in u32.
+        let (mut n, mut bad) = (0u32, 0u32);
+        let (hp, lp) = (h.as_ptr(), lens.as_ptr());
+        let mut i = 0usize;
+        // SAFETY: syms <= 256 == h.len() == lens.len().
+        unsafe {
+            while i + 2 <= syms {
+                let f0 = *hp.add(i) as u32;
+                let l0 = u32::from(*lp.add(i));
+                let f1 = *hp.add(i + 1) as u32;
+                let l1 = u32::from(*lp.add(i + 1));
+                n = n.wrapping_add(f0 * l0 + f1 * l1);
+                bad |= (f0 & ((l0 == 0) as u32).wrapping_neg())
+                    | (f1 & ((l1 == 0) as u32).wrapping_neg());
+                i += 2;
+            }
+            if i < syms {
+                let f = *hp.add(i) as u32;
+                let l = u32::from(*lp.add(i));
+                n = n.wrapping_add(f * l);
+                bad |= f & ((l == 0) as u32).wrapping_neg();
+            }
+        }
+        return (n as usize, bad == 0);
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
+    {
+        let (mut n, mut bad) = (0u64, 0u64);
+        for (&f, &l) in h[..syms].iter().zip(&lens[..syms]) {
+            n += f * l as u64;
+            bad |= f & ((l == 0) as u64).wrapping_neg();
+        }
+        (n as usize, bad == 0)
+    }
+}
+
 impl Table {
     /// cost returns the size in bits of histogram h[..syms] coded with t, and false if a value
     /// has no code.
+    #[inline(always)]
     pub(super) fn cost(&self, h: &[u64; 256], syms: usize) -> (usize, bool) {
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
-        {
-            debug_assert!(syms <= 256);
-            // Every histogram count in MinLZ SIMD blocks fits in u32 (block <= 8 MB), and
-            // total bits (<= 8 MB * 12) fits comfortably in u32.
-            let (mut n, mut bad) = (0u32, 0u32);
-            let (hp, lp) = (h.as_ptr(), self.lens.as_ptr());
-            let mut i = 0usize;
-            // SAFETY: syms <= 256 == h.len() == self.lens.len().
-            unsafe {
-                while i + 2 <= syms {
-                    let f0 = *hp.add(i) as u32;
-                    let l0 = u32::from(*lp.add(i));
-                    let f1 = *hp.add(i + 1) as u32;
-                    let l1 = u32::from(*lp.add(i + 1));
-                    n = n.wrapping_add(f0 * l0 + f1 * l1);
-                    bad |= (f0 & ((l0 == 0) as u32).wrapping_neg())
-                        | (f1 & ((l1 == 0) as u32).wrapping_neg());
-                    i += 2;
-                }
-                if i < syms {
-                    let f = *hp.add(i) as u32;
-                    let l = u32::from(*lp.add(i));
-                    n = n.wrapping_add(f * l);
-                    bad |= f & ((l == 0) as u32).wrapping_neg();
-                }
-            }
-            return (n as usize, bad == 0);
-        }
-        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
-        {
-            let (mut n, mut bad) = (0u64, 0u64);
-            for (&f, &l) in h[..syms].iter().zip(&self.lens[..syms]) {
-                n += f * l as u64;
-                bad |= f & ((l == 0) as u64).wrapping_neg();
-            }
-            (n as usize, bad == 0)
-        }
+        cost_lens(&self.lens, h, syms)
     }
 
     /// Sets t to the Huffman code of h, as code lengths of stream k. h must not be empty.
@@ -1602,7 +1660,24 @@ fn tok_class_lens(h: &[u64; 256], cl: &mut [u8; 24], lens: &mut [u8; 256]) -> us
     limited_lens(&w, &lim, &mut cl[..GROUPS]);
     cl[GROUPS..GROUPS + 4].copy_from_slice(&f[0]);
     cl[GROUPS + 4..GROUPS + 8].copy_from_slice(&f[1]);
-    *lens = [0; 256];
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        use core::arch::wasm32::{i8x16_splat, v128_store};
+        let z = i8x16_splat(0);
+        let lp = lens.as_mut_ptr();
+        // SAFETY: lens has 256 bytes = 16 * 16.
+        unsafe {
+            let mut off = 0usize;
+            while off < 256 {
+                v128_store(lp.add(off).cast(), z);
+                off += 16;
+            }
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
+    {
+        *lens = [0; 256];
+    }
     for ml in 0..34 {
         let g = cl[grp.class[ml] as usize];
         if g != 0 {
@@ -1623,17 +1698,20 @@ fn tok_class_lens(h: &[u64; 256], cl: &mut [u8; 24], lens: &mut [u8; 256]) -> us
 /// `l[i] <= lim[i]`, using package-merge (Go's `simdLimitedLens`). Weights of 0 get no code, except
 /// that a code always has at least 2 lengths. w.len() must be at most 24.
 fn limited_lens(w: &[u64], lim: &[u8], l: &mut [u8]) {
-    l.fill(0);
-    let mut sym = [0u8; 24];
-    let mut ws = [0u64; 24];
-    let mut ls = [0u8; 24];
+    use core::mem::MaybeUninit;
+    for x in l.iter_mut() {
+        *x = 0;
+    }
+    let mut sym_u: [MaybeUninit<u8>; 24] = [MaybeUninit::uninit(); 24];
+    let mut ws_u: [MaybeUninit<u64>; 24] = [MaybeUninit::uninit(); 24];
+    let mut ls_u: [MaybeUninit<u8>; 24] = [MaybeUninit::uninit(); 24];
     let (mut n, mut max_lim, mut min_lim, mut sum) = (0usize, 0u8, u8::MAX, 0u64);
     for (i, &x) in w.iter().enumerate() {
         if x > 0 {
-            sym[n] = i as u8;
-            ws[n] = x;
+            sym_u[n].write(i as u8);
+            ws_u[n].write(x);
             let li = lim[i];
-            ls[n] = li;
+            ls_u[n].write(li);
             n += 1;
             max_lim = max_lim.max(li);
             min_lim = min_lim.min(li);
@@ -1651,6 +1729,14 @@ fn limited_lens(w: &[u64], lim: &[u8], l: &mut [u8]) {
         }
         return;
     }
+    // SAFETY: `sym_u[..n]`, `ws_u[..n]`, `ls_u[..n]` were written above and `n <= w.len() <= 24`.
+    let (sym, ws, ls) = unsafe {
+        (
+            core::slice::from_raw_parts_mut(sym_u.as_mut_ptr().cast::<u8>(), n),
+            core::slice::from_raw_parts_mut(ws_u.as_mut_ptr().cast::<u64>(), n),
+            core::slice::from_raw_parts_mut(ls_u.as_mut_ptr().cast::<u8>(), n),
+        )
+    };
     if n == 2 {
         l[sym[0] as usize] = 1;
         l[sym[1] as usize] = 1;
@@ -1700,7 +1786,6 @@ fn limited_lens(w: &[u64], lim: &[u8], l: &mut [u8]) {
         // unconstrained tie-broken optimal tree is mathematically identical to package-merge
         // (removing unavailable coins at levels > depth[i] cannot make any other tree better or
         // break ties differently), skipping the O(max_lim * n) package-merge tables completely.
-        use core::mem::MaybeUninit;
         let mut nf: [MaybeUninit<u32>; 47] = [MaybeUninit::uninit(); 47];
         let mut par: [MaybeUninit<u8>; 47] = [MaybeUninit::uninit(); 47];
         // SAFETY: n <= 24 so 2*n - 1 <= 47; every slot read was written earlier.
@@ -1760,10 +1845,10 @@ fn limited_lens(w: &[u64], lim: &[u8], l: &mut [u8]) {
                 return;
             }
             let ws32 = core::slice::from_raw_parts(nf.as_ptr().cast::<u32>(), n);
-            limited_lens_pm_u32(n, max_lim, min_lim, &sym, ws32, &ls, l);
+            limited_lens_pm_u32(n, max_lim, min_lim, sym, ws32, ls, l);
         }
     } else {
-        limited_lens_pm_u64(n, max_lim, &sym, &ws, &ls, l);
+        limited_lens_pm_u64(n, max_lim, sym, ws, ls, l);
     }
 }
 
@@ -1774,9 +1859,9 @@ fn limited_lens_pm_u32(
     n: usize,
     max_lim: u8,
     min_lim: u8,
-    sym: &[u8; 24],
+    sym: &[u8],
     ws: &[u32],
-    ls: &[u8; 24],
+    ls: &[u8],
     l: &mut [u8],
 ) {
     use core::mem::MaybeUninit;
@@ -1911,9 +1996,9 @@ fn limited_lens_pm_u32(
 fn limited_lens_pm_u64(
     n: usize,
     max_lim: u8,
-    sym: &[u8; 24],
-    ws: &[u64; 24],
-    ls: &[u8; 24],
+    sym: &[u8],
+    ws: &[u64],
+    ls: &[u8],
     l: &mut [u8],
 ) {
     use core::mem::MaybeUninit;

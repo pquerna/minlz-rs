@@ -21,6 +21,54 @@ use super::kernel::{
 use super::kernel::{load64, store64};
 use super::{ERR_CODE_LEN, ERR_KRAFT, ERR_NO_SYMBOLS, Error, MAX_CODE_LEN};
 
+/// Decode-only view of [`Table`]: omits `lens` (256 B) and `s2r` (256 B) that decoding never
+/// reads, shrinking each decoder cache slot by 512 bytes (~32% smaller cache footprint).
+#[derive(Clone)]
+pub(crate) struct DecodeTable {
+    /// Rank to symbol, zero padded.
+    pub(super) r2s: [u8; R2S_LEN],
+    /// Pre-order schedule.
+    pub(super) sched: [Rec; 255],
+    /// 0 for an invalid table.
+    pub(super) nsched: u16,
+    /// Leaves; 2 for a single-symbol table.
+    pub(super) nranks: u16,
+}
+
+impl Default for DecodeTable {
+    fn default() -> Self {
+        DecodeTable {
+            r2s: [0; R2S_LEN],
+            sched: [Rec::default(); 255],
+            nsched: 0,
+            nranks: 0,
+        }
+    }
+}
+
+impl DecodeTable {
+    #[inline]
+    pub(crate) fn valid(&self) -> bool {
+        self.nsched != 0
+    }
+
+    pub(crate) fn set_lengths_simd(&mut self, lens: &[u8; 256]) -> Result<(), Error> {
+        self.nsched = 0;
+        if any_len_ge_16(lens) {
+            return Err(ERR_CODE_LEN);
+        }
+        build_core(
+            &mut self.r2s,
+            &mut self.sched,
+            &mut self.nsched,
+            &mut self.nranks,
+            None,
+            lens,
+            true,
+        )
+    }
+}
+
 /// Code lengths and the coding tree derived from them. The tree is a pure function of the
 /// lengths, so encoder and decoder agree on it.
 ///
@@ -271,7 +319,29 @@ impl Table {
         build_s2r: bool,
         single_len1: bool,
     ) -> Result<(), Error> {
-        // Symbols are counted and placed in 8 interleaved segments of the symbol range (C
+        build_core(
+            &mut self.r2s,
+            &mut self.sched,
+            &mut self.nsched,
+            &mut self.nranks,
+            if build_s2r { Some(&mut self.s2r) } else { None },
+            l,
+            single_len1,
+        )
+    }
+}
+
+/// Shared schedule/rank-table builder used by both [`Table`] and decode-only [`DecodeTable`].
+fn build_core(
+    r2s: &mut [u8; R2S_LEN],
+    sched: &mut [Rec; 255],
+    nsched: &mut u16,
+    nranks: &mut u16,
+    mut s2r_opt: Option<&mut [u8; 256]>,
+    l: &[u8; 256],
+    single_len1: bool,
+) -> Result<(), Error> {
+    let build_s2r = s2r_opt.is_some();
         // uses 4 quarters): neighboring symbols often share a length, and every counter or
         // cursor update waits for the previous one of its segment and length.
         // The segments only span the symbols up to the last 8 with a length: small alphabets
@@ -367,21 +437,21 @@ impl Table {
                     }
                 }
             }
-            if build_s2r {
-                self.s2r = [0xFF; 256];
-                self.s2r[usize::from(s)] = 0;
-                self.r2s = [0; R2S_LEN];
+            if let Some(s2r) = s2r_opt.as_deref_mut() {
+                *s2r = [0xFF; 256];
+                s2r[usize::from(s)] = 0;
+                *r2s = [0; R2S_LEN];
             } else {
-                self.r2s[..64].fill(0);
+                r2s[..64].fill(0);
             }
-            self.sched[0] = Rec {
+            sched[0] = Rec {
                 op: KIND_BOTH,
                 param: 0,
                 right: 0,
             };
-            self.r2s[0] = s;
-            self.r2s[1] = s;
-            (self.nranks, self.nsched) = (2, 1);
+            r2s[0] = s;
+            r2s[1] = s;
+            (*nranks, *nsched) = (2, 1);
             return Ok(());
         }
         if kraft != 1 << MAX_CODE_LEN {
@@ -462,12 +532,12 @@ impl Table {
         // SAFETY: items[..n] was initialized by the n used symbols above.
         let items: &[u8] = unsafe { core::slice::from_raw_parts(ip, n) };
 
-        if build_s2r {
+        if let Some(s2r) = s2r_opt.as_deref_mut() {
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
             {
                 use core::arch::wasm32::{i8x16_splat, v128_store};
                 let ff = i8x16_splat(-1);
-                let p = self.s2r.as_mut_ptr();
+                let p = s2r.as_mut_ptr();
                 // SAFETY: s2r has 256 bytes = 16 * 16 bytes.
                 unsafe {
                     for i in 0..16 {
@@ -477,7 +547,7 @@ impl Table {
             }
             #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
             {
-                self.s2r = [0xFF; 256];
+                *s2r = [0xFF; 256];
             }
         }
 
@@ -527,9 +597,11 @@ impl Table {
         // guarantees that the next chunk is never shallower than the current node.
         let mut stack: [MaybeUninit<Open>; MAX_CODE_LEN] = [MaybeUninit::uninit(); MAX_CODE_LEN];
         let (mut sp, mut nrec, mut rank, mut depth) = (0usize, 0usize, 0usize, 0u8);
-        let r2s_p = self.r2s.as_mut_ptr();
-        let sched_p = self.sched.as_mut_ptr();
-        let s2r_p = self.s2r.as_mut_ptr();
+        let r2s_p = r2s.as_mut_ptr();
+        let sched_p = sched.as_mut_ptr();
+        let s2r_p = s2r_opt
+            .as_deref_mut()
+            .map_or(core::ptr::null_mut(), |s| s.as_mut_ptr());
         // SAFETY: a valid complete code of <= 256 symbols has depth <= MAX_CODE_LEN,
         // nrec <= 255, rank <= 256, and every chunk slice lies inside items[..n].
         unsafe {
@@ -653,11 +725,10 @@ impl Table {
         }
         #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
         if build_s2r {
-            self.r2s[rank..].fill(0);
+            r2s[rank..].fill(0);
         } else {
-            self.r2s[rank..(rank + 64).min(R2S_LEN)].fill(0);
+            r2s[rank..(rank + 64).min(R2S_LEN)].fill(0);
         }
-        (self.nranks, self.nsched) = (rank as u16, nrec as u16);
+        (*nranks, *nsched) = (rank as u16, nrec as u16);
         Ok(())
-    }
 }

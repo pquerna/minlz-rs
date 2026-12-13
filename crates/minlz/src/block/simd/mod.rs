@@ -248,10 +248,6 @@ const fn new_layout(k: usize, lo: usize, hi: usize) -> Layout {
     l
 }
 
-/// Per-stream direct-mapped table cache slots (power of two). Shared by decoder and encoder
-/// caches so recurring tables across blocks hit with zero `Table::build_inner` work.
-pub(crate) const TABLE_CACHE_SLOTS: usize = 64;
-
 /// Fast hash over `(mode, raw)` (valid serialized tables are 5..=128 bytes).
 /// Callers mask with `(SLOTS - 1)` for their power-of-two cache size.
 #[inline(always)]
@@ -278,6 +274,66 @@ pub(crate) fn hash_table_key(mode: usize, raw: &[u8]) -> usize {
         }
     }
     ((h ^ (h >> 32)) >> 24) as usize
+}
+
+/// Fast equality check for serialized table headers (`4..=128` bytes), avoiding `memcmp` calls
+/// on the hot cache-hit path. The tiny `n <= 16` path (all `CLASS_LENS` and `DELTA_LENS` headers)
+/// stays inline; longer `CODE_LENS` headers (`17..=128` bytes) call out-of-line SIMD128 compare
+/// so callers stay compact in L1i.
+#[inline(always)]
+pub(crate) fn raw_table_eq(a: &[u8; 128], b: &[u8]) -> bool {
+    let n = b.len();
+    debug_assert!((4..=128).contains(&n));
+    let (ap, bp) = (a.as_ptr(), b.as_ptr());
+    // SAFETY: `4 <= n <= 128 == a.len()` and `b.len() == n`.
+    unsafe {
+        if n <= 16 {
+            if n >= 8 {
+                ap.cast::<u64>().read_unaligned() == bp.cast::<u64>().read_unaligned()
+                    && ap.add(n - 8).cast::<u64>().read_unaligned()
+                        == bp.add(n - 8).cast::<u64>().read_unaligned()
+            } else {
+                ap.cast::<u32>().read_unaligned() == bp.cast::<u32>().read_unaligned()
+                    && ap.add(n - 4).cast::<u32>().read_unaligned()
+                        == bp.add(n - 4).cast::<u32>().read_unaligned()
+            }
+        } else {
+            raw_table_eq_long(ap, bp, n)
+        }
+    }
+}
+
+#[inline(never)]
+unsafe fn raw_table_eq_long(ap: *const u8, bp: *const u8, n: usize) -> bool {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        use core::arch::wasm32::{i8x16_bitmask, i8x16_eq, v128_load};
+        // SAFETY: caller guarantees `16 < n <= 128` and both `ap` and `bp` are valid for `n` bytes.
+        unsafe {
+            let mut i = 0;
+            while i + 16 <= n {
+                let x = v128_load(ap.add(i).cast());
+                let y = v128_load(bp.add(i).cast());
+                if i8x16_bitmask(i8x16_eq(x, y)) != 0xFFFF {
+                    return false;
+                }
+                i += 16;
+            }
+            if i < n {
+                let x = v128_load(ap.add(n - 16).cast());
+                let y = v128_load(bp.add(n - 16).cast());
+                if i8x16_bitmask(i8x16_eq(x, y)) != 0xFFFF {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
+    {
+        // SAFETY: caller guarantees both pointers are valid for `n` bytes.
+        unsafe { core::slice::from_raw_parts(ap, n) == core::slice::from_raw_parts(bp, n) }
+    }
 }
 
 /// Reads the reverse varint that ends at the end of `b`.

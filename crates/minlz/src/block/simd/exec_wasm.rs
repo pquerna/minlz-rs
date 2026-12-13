@@ -188,12 +188,13 @@ unsafe fn copy32(dst: *mut u8, src: *const u8) {
 #[inline(always)]
 unsafe fn expand8(f: u64, p: &mut *const u8) -> u64 {
     const ONES: u64 = 0x0101_0101_0101_0101;
-    let c = f.wrapping_mul(ONES);
-    let idx = c.wrapping_sub(f) | ((f ^ ONES) << 7);
+    // Exclusive prefix sum in each byte: `f * (ONES - 1) == f * ONES - f`. Since each byte of `f`
+    // is 0 or 1, `f.count_ones()` equals the sum of bytes (replacing a second `imulq` with `popcnt`).
+    let idx = f.wrapping_mul(ONES - 1) | ((f ^ ONES) << 7);
     // SAFETY: *p has 8 readable bytes; valid indices are 0..=7, inactive lanes are >= 0x80 (zeroed).
     unsafe {
         let v = v128_load64_zero((*p).cast());
-        *p = p.add((c >> 56) as usize);
+        *p = p.add(f.count_ones() as usize);
         let iv = i64x2(idx as i64, 0);
         i64x2_extract_lane::<0>(i8x16_swizzle(v, iv)) as u64
     }
@@ -417,38 +418,80 @@ unsafe fn exec_loop<const DELTA: bool, const FLAT: bool>(
             // bleeds across byte boundaries into the masked bit.
             let has_esc = (((lw & (lw >> 5)) & ONES) | ((tw & (tw >> 5)) & (ONES << 2))) != 0;
             if !has_esc {
-                for _ in 0..4 {
-                    step_op::<DELTA, FLAT, true, true>(
-                        dst,
-                        rawp,
-                        &mut escp,
-                        &mut dp,
-                        &mut litp,
-                        &mut last,
-                        &mut pos,
-                        &mut rw,
-                        &mut err,
-                        (tw as u8 >> 2) as usize,
-                        (lw as u8) as usize,
-                        (sw as u8) as usize,
-                    );
-                    step_op::<DELTA, FLAT, false, true>(
-                        dst,
-                        rawp,
-                        &mut escp,
-                        &mut dp,
-                        &mut litp,
-                        &mut last,
-                        &mut pos,
-                        &mut rw,
-                        &mut err,
-                        ((tw >> 8) as u8 >> 2) as usize,
-                        ((lw >> 8) as u8) as usize,
-                        ((sw >> 8) as u8) as usize,
-                    );
-                    tw >>= 16;
-                    lw >>= 16;
-                    sw >>= 16;
+                if !DELTA && FLAT {
+                    // Unroll all 8 branchless flat ops straight-line so TurboFan drops the inner
+                    // loop counter, inner `WasmStackGuard` safepoint, and repeated `rbp` spills of
+                    // `tw`/`lw`/`sw`/`pos` on every 2-op iteration.
+                    macro_rules! flat_pair {
+                        ($s0:expr, $s1:expr) => {
+                            step_op::<DELTA, FLAT, true, true>(
+                                dst,
+                                rawp,
+                                &mut escp,
+                                &mut dp,
+                                &mut litp,
+                                &mut last,
+                                &mut pos,
+                                &mut rw,
+                                &mut err,
+                                ((tw >> $s0) as u8 >> 2) as usize,
+                                ((lw >> $s0) as u8) as usize,
+                                ((sw >> $s0) as u8) as usize,
+                            );
+                            step_op::<DELTA, FLAT, false, true>(
+                                dst,
+                                rawp,
+                                &mut escp,
+                                &mut dp,
+                                &mut litp,
+                                &mut last,
+                                &mut pos,
+                                &mut rw,
+                                &mut err,
+                                ((tw >> $s1) as u8 >> 2) as usize,
+                                ((lw >> $s1) as u8) as usize,
+                                ((sw >> $s1) as u8) as usize,
+                            );
+                        };
+                    }
+                    flat_pair!(0, 8);
+                    flat_pair!(16, 24);
+                    flat_pair!(32, 40);
+                    flat_pair!(48, 56);
+                } else {
+                    for _ in 0..4 {
+                        step_op::<DELTA, FLAT, true, true>(
+                            dst,
+                            rawp,
+                            &mut escp,
+                            &mut dp,
+                            &mut litp,
+                            &mut last,
+                            &mut pos,
+                            &mut rw,
+                            &mut err,
+                            (tw as u8 >> 2) as usize,
+                            (lw as u8) as usize,
+                            (sw as u8) as usize,
+                        );
+                        step_op::<DELTA, FLAT, false, true>(
+                            dst,
+                            rawp,
+                            &mut escp,
+                            &mut dp,
+                            &mut litp,
+                            &mut last,
+                            &mut pos,
+                            &mut rw,
+                            &mut err,
+                            ((tw >> 8) as u8 >> 2) as usize,
+                            ((lw >> 8) as u8) as usize,
+                            ((sw >> 8) as u8) as usize,
+                        );
+                        tw >>= 16;
+                        lw >>= 16;
+                        sw >>= 16;
+                    }
                 }
             } else {
                 for _ in 0..4 {
@@ -574,6 +617,7 @@ pub(super) unsafe fn exec_flat_wasm(
 }
 
 /// Runs `n` operations of a flat chunk from bit `pos` of `raw` (delta literals).
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn exec_flat_delta_wasm(
     dst: *mut u8,
