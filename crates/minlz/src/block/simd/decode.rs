@@ -28,12 +28,15 @@ use crate::block::format::get_uvarint;
 use crate::pivco;
 use crate::xxh3::Hasher;
 
-/// Per-stream direct-mapped decoder table cache slots (power of two).
-const DEC_CACHE_SLOTS: usize = 128;
+/// Shared direct-mapped decoder table cache slots across all 5 streams (power of two).
+/// Streams like LITS and TOK carry far more distinct tables than ESC/LL, so sharing a single
+/// direct-mapped table keyed by `(k, mode, raw)` yields higher hit rates for the same footprint.
+const DEC_CACHE_SLOTS: usize = 1024;
 
 #[derive(Clone)]
 struct TableSlot {
-    mode: u8,
+    /// Non-zero `(k << 3) | mode` when populated; 0 when empty (valid modes are >= 2).
+    tag: u8,
     raw: [u8; 128],
     tab: pivco::Table,
 }
@@ -41,7 +44,7 @@ struct TableSlot {
 impl Default for TableSlot {
     fn default() -> Self {
         TableSlot {
-            mode: 0,
+            tag: 0,
             raw: [0; 128],
             tab: pivco::Table::default(),
         }
@@ -51,10 +54,10 @@ impl Default for TableSlot {
 /// The pivco decoder and the current table of each stream: what reading an entry needs.
 pub(super) struct Tables {
     pv: pivco::Decoder,
-    /// Flat per-stream direct-mapped cache `(LITS + 1) * DEC_CACHE_SLOTS`, allocated directly
-    /// on the heap via `vec!` so it never touches the thread stack.
+    /// Shared direct-mapped cache across streams, allocated directly on the heap via `vec!`
+    /// so it never touches the thread stack.
     cache: Box<[TableSlot]>,
-    /// Active cache index into `cache` for each stream (`k * DEC_CACHE_SLOTS + slot`).
+    /// Active cache index into `cache` for each stream (`0..DEC_CACHE_SLOTS`).
     cur: [usize; LITS + 1],
     have: [bool; LITS + 1],
 }
@@ -63,8 +66,8 @@ impl Default for Tables {
     fn default() -> Self {
         Tables {
             pv: pivco::Decoder::default(),
-            cache: vec![TableSlot::default(); (LITS + 1) * DEC_CACHE_SLOTS].into_boxed_slice(),
-            cur: core::array::from_fn(|k| k * DEC_CACHE_SLOTS),
+            cache: vec![TableSlot::default(); DEC_CACHE_SLOTS].into_boxed_slice(),
+            cur: [0; LITS + 1],
             have: [false; LITS + 1],
         }
     }
@@ -500,14 +503,26 @@ impl Tables {
                 .div_ceil(2)
         };
         let raw = b.get(..n)?;
-        // Fast path: direct-mapped per-stream cache hit skips nibble unpacking, layout expansion,
-        // validation, Table::build, and any table copy.
-        let slot_idx = k * DEC_CACHE_SLOTS + (hash_table_key(mode, raw) & (DEC_CACHE_SLOTS - 1));
-        let slot = &mut self.cache[slot_idx];
-        if slot.mode == mode as u8 && slot.tab.valid() && slot.raw[..n] == *raw {
+        // Fast path: shared direct-mapped cache hit skips nibble unpacking, layout expansion,
+        // validation, Table::build, and any table copy. Protect active slots of other streams
+        // from eviction so their `CURRENT` tables remain intact within a block.
+        let tag = ((k as u8) << 3) | (mode as u8);
+        let mut slot_idx = hash_table_key(tag as usize, raw) & (DEC_CACHE_SLOTS - 1);
+        let slot = &self.cache[slot_idx];
+        if slot.tag == tag && slot.tab.valid() && slot.raw[..n] == *raw {
             self.cur[k] = slot_idx;
             self.have[k] = true;
             return Some(n);
+        }
+        // On a miss, avoid clobbering any other stream's currently active table slot.
+        while (0..=LITS).any(|j| j != k && self.have[j] && self.cur[j] == slot_idx) {
+            slot_idx = (slot_idx + 1) & (DEC_CACHE_SLOTS - 1);
+            let s = &self.cache[slot_idx];
+            if s.tag == tag && s.tab.valid() && s.raw[..n] == *raw {
+                self.cur[k] = slot_idx;
+                self.have[k] = true;
+                return Some(n);
+            }
         }
 
         let mut lens = [0u8; 256];
@@ -601,10 +616,10 @@ impl Tables {
         // set_lengths_simd checks single-symbol length == 1 (and skips s2r outside tests).
         let slot = &mut self.cache[slot_idx];
         if slot.tab.set_lengths_simd(&lens, cfg!(test)).is_err() {
-            slot.mode = 0;
+            slot.tag = 0;
             return None;
         }
-        slot.mode = mode as u8;
+        slot.tag = tag;
         slot.raw[..n].copy_from_slice(raw);
         self.cur[k] = slot_idx;
         self.have[k] = true;
