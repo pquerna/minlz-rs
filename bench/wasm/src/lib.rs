@@ -426,3 +426,38 @@ pub extern "C" fn mlz_encode_range(level: i32, first: usize, count: usize, reps:
         total
     })
 }
+
+/// Turns off the CPU features in `mask` (`minlz::cpu` bits) until [`mlz_enable`].
+#[unsafe(no_mangle)]
+pub extern "C" fn mlz_disable(mask: u32) {
+    if mask == 0 {
+        minlz::cpu::enable_all();
+    } else {
+        minlz::cpu::disable(mask);
+    }
+}
+
+/// A fixed mixed integer/float loop, to normalize throughput for the machine's current speed.
+/// Returns a value that depends on every iteration, so nothing folds away.
+#[unsafe(no_mangle)]
+pub extern "C" fn mlz_calib(iters: u32) -> u64 {
+    let mut x = 0x1234_5678_9abc_def0u64;
+    let mut f = 1.000_000_1f64;
+    let mut i = 0u32;
+    while i < iters {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x = x.wrapping_mul(0x2545_f491_4f6c_dd1d).wrapping_add(u64::from(i));
+        f = f * 1.000_000_000_1 + (x as f64) * 1e-18;
+        i += 1;
+    }
+    x ^ f.to_bits()
+}
+
+/// Forces the SIMD block and pivco tiers of this thread to the portable kernels (`on`), or back
+/// to the best tier. `bench/wasm/run.mjs` measures both sides of a change back to back.
+#[unsafe(no_mangle)]
+pub extern "C" fn mlz_force(on: u32) {
+    minlz::cpu::force_generic(on != 0);
+}

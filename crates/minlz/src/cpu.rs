@@ -39,6 +39,33 @@ pub const PIVCO_WASM: u32 = 128;
 
 static DISABLED: AtomicU32 = AtomicU32::new(0);
 
+#[cfg(feature = "unstable-internals")]
+thread_local! {
+    /// Set by [`force_generic`], for tools that compare the tiers of one build.
+    static FORCE_GENERIC: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Forces the SIMD block and pivco tiers of this thread to the portable kernels (`on`), or back
+/// to the best tier the CPU has. It is for `unstable-internals` tools that measure one build's
+/// tiers against each other, so it is not covered by semver.
+#[cfg(feature = "unstable-internals")]
+pub fn force_generic(on: bool) {
+    FORCE_GENERIC.with(|c| c.set(on));
+}
+
+/// Reports whether [`force_generic`] turned the portable kernels on for this thread.
+#[inline]
+pub(crate) fn forced_generic() -> bool {
+    #[cfg(feature = "unstable-internals")]
+    {
+        FORCE_GENERIC.try_with(|c| c.get()).unwrap_or(false)
+    }
+    #[cfg(not(feature = "unstable-internals"))]
+    {
+        false
+    }
+}
+
 /// Turns off the features in `mask` (a union of the constants above) until [`enable_all`].
 #[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
 pub fn disable(mask: u32) {
@@ -135,11 +162,18 @@ fn detect() -> u32 {
     NEON
 }
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+fn detect() -> u32 {
+    // A wasm module that uses SIMD128 declares the feature, so the host runs both tiers.
+    WASM_SIMD | PIVCO_WASM
+}
+
 #[cfg(any(
     miri,
     not(any(
         target_arch = "x86_64",
-        all(target_arch = "aarch64", target_endian = "little")
+        all(target_arch = "aarch64", target_endian = "little"),
+        all(target_arch = "wasm32", target_feature = "simd128")
     ))
 ))]
 fn detect() -> u32 {

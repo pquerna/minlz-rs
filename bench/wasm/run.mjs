@@ -20,6 +20,9 @@ const wasmPath = path.join(here, 'target/wasm32-unknown-unknown/release/minlz_wa
 const goldenPath = path.join(here, 'golden.json');
 const corpusDir = process.env.MINLZ_WASM_CORPUS || '/tmp/s3-codec';
 
+const CALIB_ITERS = 5_000_000;
+const calibRefPath = path.join(here, 'calib.json');
+
 const ERR = {
   1: 'encode failed',
   2: 'decoded_len failed',
@@ -184,24 +187,73 @@ function main() {
     return times;
   }
 
-  function encodeFile(f, level, reps) {
+  // Paired A/B: the same pass with the SIMD128 tier on and off, back to back, so a change in the
+  // machine's speed between runs cannot make a tier look better or worse. On a build without the
+  // tier both sides run the same kernels, which makes the ratio 1.
+  const WASM_BITS = 64 | 128;
+  function pair(fn, reps) {
+    const on = [];
+    const off = [];
+    for (let r = 0; r < reps; r++) {
+      e.mlz_force(0);
+      let ts = performance.now();
+      fn();
+      on.push(performance.now() - ts);
+      checkError(0, 'paired on');
+      e.mlz_force(1);
+      ts = performance.now();
+      fn();
+      off.push(performance.now() - ts);
+      checkError(0, 'paired off');
+      e.mlz_force(0);
+    }
+    return {on: median(on), off: median(off), ratio: median(on.map((v, i) => off[i] / v))};
+  }
+  const ratioGeomean = (rs) => Math.exp(rs.reduce((a, r) => a + Math.log(r), 0) / rs.length);
+
+  function calib() {
+    const ts = [];
+    for (let i = 0; i < 5; i++) {
+      const s = performance.now();
+      e.mlz_calib(CALIB_ITERS);
+      ts.push(performance.now() - s);
+    }
+    return median(ts);
+  }
+
+  function encodeAt(level, reps) {
     const times = [];
+    let index = null;
     for (let r = 0; r < reps; r++) {
       const s = performance.now();
-      const ret = e.mlz_encode_range(level, f.first, f.blocks.length, 1);
+      e.mlz_encode(level, 1);
       times.push(performance.now() - s);
-      checkError(ret, `encode ${f.name}`);
+      index = indexOf();
+    }
+    for (const f of files) {
+      let enc = 0;
+      for (let i = 0; i < f.blocks.length; i++) enc += index[2 * (f.first + i) + 1];
+      f.enc = enc;
     }
     return times;
   }
 
-  function decodeFile(f, reps) {
+  function decodeWarm(reps) {
     const times = [];
     for (let r = 0; r < reps; r++) {
       const s = performance.now();
-      const ret = e.mlz_decode_range(f.first, f.blocks.length, 1);
+      e.mlz_decode(1);
       times.push(performance.now() - s);
-      checkError(ret, `decode ${f.name}`);
+    }
+    return times;
+  }
+
+  function decodeCold(mode, passes) {
+    const times = [];
+    for (let p = 0; p < passes; p++) {
+      const s = performance.now();
+      e.mlz_decode_cold(mode);
+      times.push(performance.now() - s);
     }
     return times;
   }
@@ -241,18 +293,21 @@ function main() {
     return;
   }
 
-  // FastestSimd is the shipping choice for SIMD blocks. Each corpus file is measured on its own
-  // and the metric is the geometric mean, so no single file dominates.
-  // One stored pass first, so the per-file decodes have encodings to read.
+  // One stored pass, then the pair measurements read it.
   encodeAt(5, 1);
   start = performance.now();
+  const calibMs = calib();
   for (const f of files) {
-    f.encMs = median(encodeFile(f, 5, 3));
-    f.decMs = median(decodeFile(f, 5));
+    f.encPair = pair(() => {
+      if (e.mlz_encode_range(5, f.first, f.blocks.length, 1) === 0 && e.mlz_error() !== 0) die('encode failed');
+    }, 3);
+    f.decPair = pair(() => {
+      if (e.mlz_decode_range(f.first, f.blocks.length, 1) === 0 && e.mlz_error() !== 0) die('decode failed');
+    }, 5);
   }
   phases.encode = performance.now() - start;
 
-  // Whole-corpus passes.
+  // Whole-corpus passes for the absolute numbers and the cold phases.
   start = performance.now();
   const encTimes = encodeAt(5, 3);
   const encBalTimes = encodeAt(6, 3);
@@ -272,40 +327,56 @@ function main() {
 
   const decMs = median(decTimes);
   const encMs = median(encTimes);
-  const decGeo = Math.exp(files.reduce((a, f) => a + Math.log(mbps(f.bytes, f.decMs)), 0) / files.length);
-  const encGeo = Math.exp(files.reduce((a, f) => a + Math.log(mbps(f.bytes, f.encMs)), 0) / files.length);
   const srcMB = srcBytes / 1e6;
   const encBytes = files.reduce((a, f) => a + f.enc, 0);
+  const calibOps = CALIB_ITERS / calibMs;
+  const calibRef = fs.existsSync(calibRefPath) ? JSON.parse(fs.readFileSync(calibRefPath, 'utf8')).ops_per_ms : calibOps;
+  const norm = calibRef / calibOps;
+
+  const geo = (pick) => Math.exp(files.reduce((a, f) => a + Math.log(pick(f)), 0) / files.length);
+  const decAbs = geo((f) => mbps(f.bytes, f.decPair.on));
+  const encAbs = geo((f) => mbps(f.bytes, f.encPair.on));
+  const decGen = geo((f) => mbps(f.bytes, f.decPair.off));
+  const encGen = geo((f) => mbps(f.bytes, f.encPair.off));
+  const decX = ratioGeomean(files.map((f) => f.decPair.ratio));
+  const encX = ratioGeomean(files.map((f) => f.encPair.ratio));
 
   const out = [];
-  const put = (k, v, digits = 3) => out.push(`METRIC ${k}=${typeof v === 'number' ? v.toFixed(digits) : v}`);
+  const put = (k, v, digits = 4) => out.push(`METRIC ${k}=${typeof v === 'number' ? v.toFixed(digits) : v}`);
 
-  // Primary: geometric mean of the per-file throughputs (each a median of its passes).
-  put('decode_mb_s', decGeo);
-  put('encode_mb_s', encGeo);
-  put('decode_all_mb_s', mbps(srcBytes, decMs));
-  put('encode_all_mb_s', mbps(srcBytes, encMs));
-  put('decode_balanced_mb_s', mbps(srcBytes, median(decBalTimes)));
-  put('encode_balanced_mb_s', mbps(srcBytes, median(encBalTimes)));
-  put('decode_cold_fresh_mb_s', mbps(srcBytes, median(coldFresh)));
-  put('decode_cold_clear_mb_s', mbps(srcBytes, median(coldClear)));
+  // Objectives: paired tier ratios (machine-speed independent), and calibration-normalized
+  // absolute throughput (so a win in shared code still counts).
+  put('decode_x', decX);
+  put('encode_x', encX);
+  put('decode_cal', decAbs * norm, 1);
+  put('encode_cal', encAbs * norm, 1);
+  // Monitors.
+  put('decode_mb_s', decAbs, 1);
+  put('encode_mb_s', encAbs, 1);
+  put('decode_generic_mb_s', decGen, 1);
+  put('encode_generic_mb_s', encGen, 1);
+  put('decode_all_mb_s', mbps(srcBytes, decMs), 1);
+  put('encode_all_mb_s', mbps(srcBytes, encMs), 1);
+  put('decode_balanced_mb_s', mbps(srcBytes, median(decBalTimes)), 1);
+  put('encode_balanced_mb_s', mbps(srcBytes, median(encBalTimes)), 1);
+  put('decode_cold_fresh_mb_s', mbps(srcBytes, median(coldFresh)), 1);
+  put('decode_cold_clear_mb_s', mbps(srcBytes, median(coldClear)), 1);
   put('size_ratio', encBytes / srcBytes, 5);
   put('wasm_kb', wasmBytes / 1024, 1);
+  put('calib_ops_per_ms', calibOps, 1);
   put('corpus_mb', srcMB, 1);
   put('blocks', total, 0);
-  // Per corpus file, so a change that helps one data shape and hurts another is visible.
   for (const f of files) {
     const tag = f.name.replace('.blocks', '').replace(/[^a-z0-9]/gi, '');
-    put(`decode_${tag}_mb_s`, mbps(f.bytes, f.decMs));
-    put(`encode_${tag}_mb_s`, mbps(f.bytes, f.encMs));
-    put(`ratio_${tag}`, f.enc / f.bytes, 5);
+    put(`decode_${tag}_mb_s`, mbps(f.bytes, f.decPair.on), 1);
+    put(`encode_${tag}_mb_s`, mbps(f.bytes, f.encPair.on), 1);
   }
 
   console.log(out.join('\n'));
   console.error(
     `phases ms: load ${phases.load.toFixed(0)} copy ${phases.copy.toFixed(0)} ` +
       `encode ${phases.encode.toFixed(0)} decode ${phases.decode.toFixed(0)} ` +
-      `cold ${phases.cold.toFixed(0)}` +
+      `cold ${phases.cold.toFixed(0)} calib ${calibMs.toFixed(1)}ms` +
       (verify ? ` verify ${phases.verify.toFixed(0)}` : '') +
       `  (decode p50 ${decMs.toFixed(1)} ms over ${decTimes.length} passes)`,
   );

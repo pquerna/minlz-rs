@@ -31,6 +31,8 @@ mod generic_pack;
 mod layout;
 #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
 mod neon;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+mod wasm;
 
 #[cfg(test)]
 mod tests;
@@ -203,6 +205,8 @@ pub enum Tier {
     Avx512,
     /// arm64 NEON.
     Neon,
+    /// wasm32 SIMD128 (`-C target-feature=+simd128`).
+    Wasm,
 }
 
 impl fmt::Display for Tier {
@@ -212,6 +216,7 @@ impl fmt::Display for Tier {
             Tier::Avx2 => "avx2",
             Tier::Avx512 => "avx512",
             Tier::Neon => "neon",
+            Tier::Wasm => "wasm",
         })
     }
 }
@@ -219,6 +224,9 @@ impl fmt::Display for Tier {
 impl Tier {
     /// Returns the fastest tier usable on this CPU.
     pub fn best() -> Tier {
+        if cpu::forced_generic() {
+            return Tier::Generic;
+        }
         if cpu::has(cpu::PIVCO_AVX512) {
             return Tier::Avx512;
         }
@@ -227,6 +235,9 @@ impl Tier {
         }
         if cpu::has(cpu::NEON) {
             return Tier::Neon;
+        }
+        if cpu::has(cpu::PIVCO_WASM) {
+            return Tier::Wasm;
         }
         Tier::Generic
     }
@@ -243,6 +254,9 @@ impl Tier {
         }
         if cpu::has(cpu::NEON) {
             ts.push(Tier::Neon);
+        }
+        if cpu::has(cpu::PIVCO_WASM) {
+            ts.push(Tier::Wasm);
         }
         ts.push(Tier::Generic);
         ts
@@ -376,6 +390,16 @@ impl Tier {
             #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
             // SAFETY: the guard checked the CPU features.
             Tier::Neon if cpu::has(cpu::NEON) => unsafe { neon::exec_neon(p) },
+            Tier::Wasm => {
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+                {
+                    wasm::exec(p)
+                }
+                #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
+                {
+                    generic_exec::exec_generic(p)
+                }
+            }
             _ => generic_exec::exec_generic(p),
         }
     }
@@ -402,7 +426,7 @@ impl Tier {
     pub fn hist_uses_scratch(self) -> bool {
         match self {
             Tier::Avx512 => cpu::has(cpu::PIVCO_AVX512 | cpu::PIVCO_HIST_AVX512),
-            Tier::Avx2 | Tier::Neon | Tier::Generic => false,
+            Tier::Avx2 | Tier::Neon | Tier::Wasm | Tier::Generic => false,
         }
     }
 }

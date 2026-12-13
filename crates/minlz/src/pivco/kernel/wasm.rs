@@ -1,0 +1,234 @@
+// Copyright 2026 MinIO Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! SIMD128 pivco kernels, for `wasm32` built with `-C target-feature=+simd128`.
+//!
+//! `i8x16_swizzle` is PSHUFB: 16 lanes, index `& 15`, and a zero lane where the index has
+//! bit 7 set. The merge kernels are therefore the AVX2 ones at 16 lanes: one table add
+//! builds the 16 shuffle indices of a step, one swizzle per child, and an OR.
+//!
+//! Only the merges are SIMD here; the flat unpacks and the encoder kernels still run the
+//! portable code, which the op check in [`exec_with`](super::generic_exec::exec_with) calls.
+
+use core::arch::wasm32::*;
+
+use super::generic_exec::{Kernels, exec_with};
+use super::Program;
+
+/// `shuf0[m]`: R lanes index R, L lanes hold 0xFF minus their L index, bytes 8..15 popcount.
+/// `shuf1[m]`: the same for lanes 8..15 relative to the low byte's popcount, low half zero.
+/// These are the AVX2 tables (`g_x86_merge_shuf0/shuf1`).
+const fn merge_tabs() -> [[[u8; 16]; 256]; 2] {
+    let mut t = [[[0u8; 16]; 256]; 2];
+    let mut m = 0;
+    while m < 256 {
+        let pop = (m as u32).count_ones() as u8;
+        let (mut rs, mut rc) = (0u8, 0u8);
+        let mut i = 0;
+        while i < 8 {
+            if m >> i & 1 != 0 {
+                (t[0][m][i], rs) = (rs, rs + 1);
+            } else {
+                (t[0][m][i], rc) = (255 - rc, rc + 1);
+            }
+            t[0][m][8 + i] = pop;
+            i += 1;
+        }
+        (rs, rc) = (0, 0);
+        i = 0;
+        while i < 8 {
+            if m >> i & 1 != 0 {
+                (t[1][m][8 + i], rs) = (rs, rs + 1);
+            } else {
+                (t[1][m][8 + i], rc) = (247 - rc, rc + 1);
+            }
+            i += 1;
+        }
+        m += 1;
+    }
+    t
+}
+
+/// A 16-byte-aligned table row, so the table loads are single aligned vector loads.
+#[repr(C, align(16))]
+pub(super) struct Row<const N: usize>(pub(super) [[u8; 16]; N]);
+
+pub(super) static SHUF0: Row<256> = Row(merge_tabs()[0]);
+pub(super) static SHUF1: Row<256> = Row(merge_tabs()[1]);
+
+/// The running 16-bit bitmap mask of a step and its two children.
+pub(super) struct Merge;
+
+#[inline(always)]
+unsafe fn ld16(p: *const u8) -> v128 {
+    // SAFETY: the caller guarantees 16 readable bytes.
+    unsafe { v128_load(p.cast()) }
+}
+
+#[inline(always)]
+unsafe fn st16(p: *mut u8, v: v128) {
+    // SAFETY: the caller guarantees 16 writable bytes.
+    unsafe { v128_store(p.cast(), v) }
+}
+
+/// The 16 shuffle indices of a merge step with bitmap mask `m`.
+#[inline(always)]
+fn merge_idx(m: u16) -> v128 {
+    // SAFETY: both rows hold 256 16-byte entries.
+    unsafe {
+        i8x16_add(
+            ld16(SHUF0.0[usize::from(m as u8)].as_ptr()),
+            ld16(SHUF1.0[usize::from(m >> 8)].as_ptr()),
+        )
+    }
+}
+
+/// `out[j] = bit j ? r[j - nr] : l[nl + j]`, 16 lanes.
+#[inline(always)]
+unsafe fn merge16(m: u16, l: *const u8, r: *const u8) -> v128 {
+    let x = merge_idx(m);
+    // SAFETY: the caller guarantees 16 readable bytes at both children.
+    unsafe {
+        let y = i8x16_swizzle(ld16(r), x);
+        let z = i8x16_swizzle(ld16(l), v128_not(x));
+        v128_or(y, z)
+    }
+}
+
+/// `out[j] = bit j ? r[j - nr] : c`, 16 lanes.
+#[inline(always)]
+unsafe fn merge_cv16(m: u16, r: *const u8, c: v128) -> v128 {
+    let x = merge_idx(m);
+    // SAFETY: the caller guarantees 16 readable bytes at r.
+    unsafe {
+        let y = i8x16_swizzle(ld16(r), x);
+        // L lanes are the ones whose index has bit 7 set, as in the table.
+        v128_bitselect(c, y, i8x16_lt(x, i8x16_splat(0)))
+    }
+}
+
+/// `out[j] = bit j ? q : p`, 16 lanes.
+#[inline(always)]
+fn merge_cc16(m: u16, p: v128, q: v128) -> v128 {
+    let bits = i64x2_splat(0x8040_2010_0804_0201u64 as i64);
+    let v = u32x4_splat(u32::from(m));
+    // Lane j takes bit j of m: byte j/8 of m in lanes 8j..8j+7, then one bit per lane.
+    let spread = i8x16_shuffle::<0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1>(v, v);
+    let mask = i8x16_eq(v128_and(spread, bits), bits);
+    v128_bitselect(q, p, mask)
+}
+
+/// The `t` (1..=15) low bitmap bits at `bm`, read exactly.
+#[inline(always)]
+fn tail_bits(bm: &[u8], t: usize) -> u16 {
+    let m = if t > 8 {
+        u16::from_le_bytes([bm[0], bm[1]])
+    } else {
+        u16::from(bm[0])
+    };
+    m & ((1u16 << t) - 1)
+}
+
+/// Stores the `n` (1..=16) low bytes of `v` at `p`, writing nothing past them.
+#[inline(always)]
+unsafe fn store_exact(p: *mut u8, n: usize, v: v128) {
+    let mut b = [0u8; 16];
+    // SAFETY: the caller guarantees 16 writable bytes at p; b is 16 bytes, and n <= 16.
+    unsafe {
+        v128_store(b.as_mut_ptr().cast(), v);
+        core::ptr::copy_nonoverlapping(b.as_ptr(), p, n);
+    }
+}
+
+/// The SIMD128 kernels behind [`Tier::Wasm`](super::Tier::Wasm).
+impl Kernels for Merge {
+    unsafe fn merge_vv(out: *mut u8, k: usize, bm: &[u8], l: *const u8, r: *const u8) -> usize {
+        let (mut j, mut nl, mut nr) = (0, 0, 0);
+        // SAFETY: 16 outputs are stored while j + 16 <= k, and each step's 16-byte loads at
+        // the cursors end at most 15 bytes past the k bytes of a child (ARENA_SLACK).
+        unsafe {
+            while k - j >= 16 {
+                let m = u16::from_le_bytes([bm[j / 8], bm[j / 8 + 1]]);
+                let v = merge16(m, l.add(nl), r.add(nr));
+                st16(out.add(j), v);
+                let pc = m.count_ones() as usize;
+                (j, nl, nr) = (j + 16, nl + 16 - pc, nr + pc);
+            }
+            let t = k - j;
+            if t > 0 {
+                let m = tail_bits(&bm[j / 8..], t);
+                let v = merge16(m, l.add(nl), r.add(nr));
+                nr += m.count_ones() as usize;
+                store_exact(out.add(j), t, v);
+            }
+        }
+        nr
+    }
+
+    unsafe fn merge_cv(out: *mut u8, k: usize, bm: &[u8], r: *const u8, c: u8) -> usize {
+        let cv = i8x16_splat(c as i8);
+        let (mut j, mut nr) = (0, 0);
+        // SAFETY: as for merge_vv, without the left child.
+        unsafe {
+            while k - j >= 16 {
+                let m = u16::from_le_bytes([bm[j / 8], bm[j / 8 + 1]]);
+                let v = merge_cv16(m, r.add(nr), cv);
+                st16(out.add(j), v);
+                nr += m.count_ones() as usize;
+                j += 16;
+            }
+            let t = k - j;
+            if t > 0 {
+                let m = tail_bits(&bm[j / 8..], t);
+                let v = merge_cv16(m, r.add(nr), cv);
+                nr += m.count_ones() as usize;
+                store_exact(out.add(j), t, v);
+            }
+        }
+        nr
+    }
+
+    fn merge_cc(out: &mut [u8], bm: &[u8], p: u8, q: u8) {
+        let (pv, qv) = (i8x16_splat(p as i8), i8x16_splat(q as i8));
+        let k = out.len();
+        let (mut j, mut o) = (0, out.as_mut_ptr());
+        // SAFETY: 16 outputs are stored while j + 16 <= k, and the tail exactly.
+        unsafe {
+            while k - j >= 16 {
+                let m = u16::from_le_bytes([bm[j / 8], bm[j / 8 + 1]]);
+                st16(o.add(j), merge_cc16(m, pv, qv));
+                j += 16;
+            }
+            let t = k - j;
+            if t > 0 {
+                let m = tail_bits(&bm[j / 8..], t);
+                store_exact(o.add(j), t, merge_cc16(m, pv, qv));
+            }
+        }
+    }
+
+    fn vert_unpack<const LN: usize>(out: &mut [u8], src: &[u8], d: u8, lut: &[u8]) {
+        super::generic_exec::Generic::vert_unpack::<LN>(out, src, d, lut)
+    }
+
+    fn nat_unpack(out: &mut [u8], src: &[u8], d: u8, lut: &[u8]) {
+        super::generic_exec::Generic::nat_unpack(out, src, d, lut)
+    }
+}
+
+/// Runs `p` with the SIMD128 merges. The op checks are the portable executor's, so a
+/// malformed op fails closed here too.
+pub(super) fn exec(p: &mut Program<'_>) -> Result<(), usize> {
+    exec_with::<Merge>(p)
+}
