@@ -1,6 +1,6 @@
 # Ephyra property-based testing harness
 
-Standalone [Ephyra](https://github.com/datadog-labs/ephyra) property-based testing harness for `minio-minlz` covering native CPU tiers (AVX-512, AVX2, Generic/Go), the clean-room `reference::decode_simd_block_strict` oracle, and a live V8 `wasm32+simd128` differential oracle (`wasm-oracle`, built with `debug-assertions` and `overflow-checks` enabled).
+Standalone [Ephyra](https://github.com/datadog-labs/ephyra) property-based testing harness for `minio-minlz` covering SIMD and non-SIMD paths: classic block levels (`SuperFast`–`Ultra`, `<= 64 KiB` and `> 64 KiB`), streaming (`Writer`, `MtWriter`, `Reader`, `decode_concurrent`, `ReadSeeker`, `Index`), `xxh3`, `pivco`, all SIMD levels (including `SmallestSimd` and `*SimdDelta`), native CPU tiers (AVX-512, AVX2, Generic/Go), the clean-room `reference::decode_simd_block_strict` oracle, and a live V8 `wasm32` differential oracle (`wasm-oracle`, with or without `+simd128`, built with `debug-assertions` and `overflow-checks` enabled).
 
 ## Running
 

@@ -53,6 +53,12 @@ fn level_from_u32(l: u32) -> Level {
         4 => Level::SuperFastSimd,
         5 => Level::BalancedSimd,
         6 => Level::UltraSimd,
+        7 => Level::SuperFast,
+        8 => Level::Ultra,
+        9 => Level::SmallestSimd,
+        10 => Level::SuperFastSimdDelta,
+        11 => Level::FastestSimdDelta,
+        12 => Level::BalancedSimdDelta,
         _ => Level::FastestSimd,
     }
 }

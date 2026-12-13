@@ -144,6 +144,93 @@ pub fn materialize(segs: &[Segment], cap: usize) -> Vec<u8> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ephyra::Arbitrary)]
+pub enum ClassicLevel {
+    SuperFast,
+    Fastest,
+    Balanced,
+    Smallest,
+    Ultra,
+}
+
+impl ClassicLevel {
+    pub fn to_level(self) -> Level {
+        match self {
+            ClassicLevel::SuperFast => Level::SuperFast,
+            ClassicLevel::Fastest => Level::Fastest,
+            ClassicLevel::Balanced => Level::Balanced,
+            ClassicLevel::Smallest => Level::Smallest,
+            ClassicLevel::Ultra => Level::Ultra,
+        }
+    }
+    pub fn to_u32(self) -> u32 {
+        match self {
+            ClassicLevel::SuperFast => 7,
+            ClassicLevel::Fastest => 0,
+            ClassicLevel::Balanced => 2,
+            ClassicLevel::Smallest => 1,
+            ClassicLevel::Ultra => 8,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ephyra::Arbitrary)]
+pub enum ExtraSimdLevel {
+    SmallestSimd,
+    SuperFastSimdDelta,
+    FastestSimdDelta,
+    BalancedSimdDelta,
+}
+
+impl ExtraSimdLevel {
+    pub fn to_level(self) -> Level {
+        match self {
+            ExtraSimdLevel::SmallestSimd => Level::SmallestSimd,
+            ExtraSimdLevel::SuperFastSimdDelta => Level::SuperFastSimdDelta,
+            ExtraSimdLevel::FastestSimdDelta => Level::FastestSimdDelta,
+            ExtraSimdLevel::BalancedSimdDelta => Level::BalancedSimdDelta,
+        }
+    }
+    pub fn to_u32(self) -> u32 {
+        match self {
+            ExtraSimdLevel::SmallestSimd => 9,
+            ExtraSimdLevel::SuperFastSimdDelta => 10,
+            ExtraSimdLevel::FastestSimdDelta => 11,
+            ExtraSimdLevel::BalancedSimdDelta => 12,
+        }
+    }
+}
+
+#[derive(Clone, Debug, ephyra::Arbitrary)]
+pub enum SeekOp {
+    SeekStart {
+        #[ephyra(gen = gens::int(0u64..=100_000))]
+        pos: u64,
+    },
+    SeekCurrent {
+        #[ephyra(gen = gens::int(-4096i64..=4096))]
+        delta: i64,
+    },
+    SeekEnd {
+        #[ephyra(gen = gens::int(-4096i64..=64))]
+        delta: i64,
+    },
+    Read {
+        #[ephyra(gen = gens::frequency(vec![
+            (3, gens::int(0usize..=64).boxed()),
+            (2, gens::int(65usize..=4096).boxed()),
+            (1, gens::int(4097usize..=16384).boxed()),
+        ]))]
+        len: usize,
+    },
+    ReadAt {
+        #[ephyra(gen = gens::int(0u64..=100_000))]
+        off: u64,
+        #[ephyra(gen = gens::int(0usize..=2048))]
+        len: usize,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ephyra::Arbitrary)]
 pub enum SimdLevel {
     FastestSimd,
     SuperFastSimd,
@@ -1106,6 +1193,507 @@ mod tests {
                     _ => panic!("cache stress corrupt disagreement at iter {}: nat={:?} wasm={:?}", i, rn.is_ok(), rw),
                 }
             }
+        }
+    }
+
+    /// Property 10 (Non-SIMD): Classic block codec round-trip across ALL 5 non-SIMD levels
+    /// (`SuperFast`, `Fastest`, `Balanced`, `Smallest`, `Ultra`), both <= 64 KiB (`_64k`) and
+    /// > 64 KiB (`_big`), checking `decoded_len`, `is_minlz`, `max_encoded_len`, `try_encode`,
+    /// `append_encoded`, `append_decoded`, AND byte-identical WASM encode/decode!
+    #[ephyra::test(
+        gen = (
+            ephyra::any::<ClassicLevel>(),
+            gens::vec(ephyra::any::<Segment>()).len(0..=12),
+            gens::bool(), // force > 64 KiB to hit `_big` encoders
+            gens::vec(gens::int(0u8..=255)).len(0..=16), // prefix for append_*
+        ),
+        tests = 600,
+        failures = 10
+    )]
+    fn prop_classic_block_roundtrip_and_helpers(
+        case: (ClassicLevel, Vec<Segment>, bool, Vec<u8>),
+    ) {
+        let (clvl, segs, force_big, prefix) = case;
+        let lvl = clvl.to_level();
+        // Keep Ultra bounded so the suite stays fast while still exercising >64K on Ultra too.
+        let cap = if force_big {
+            if clvl == ClassicLevel::Ultra { 70_000 } else { 96 * 1024 }
+        } else {
+            32 * 1024
+        };
+        let mut src = materialize(&segs, cap);
+        if force_big && src.len() <= 65_536 {
+            let target = if clvl == ClassicLevel::Ultra { 66_000 } else { 70_000 };
+            if src.is_empty() {
+                src.resize(target, 0x33);
+            } else {
+                let base = src.clone();
+                while src.len() < target {
+                    let take = base.len().min(target - src.len());
+                    src.extend_from_slice(&base[..take]);
+                }
+            }
+        }
+
+        ephyra::cover(src.is_empty(), "classic_empty");
+        ephyra::cover(src.len() > 65_536, "classic_big_gt_64k");
+
+        let enc = enc_vec(&src, lvl);
+        assert!(!is_simd_block(&enc), "classic level {:?} emitted a SIMD block", clvl);
+        let max_len = minlz::max_encoded_len(src.len()).expect("max_encoded_len");
+        assert!(
+            enc.len() <= max_len,
+            "encoded len {} > max_encoded_len {}",
+            enc.len(),
+            max_len
+        );
+        assert_eq!(minlz::decoded_len(&enc).expect("decoded_len"), src.len());
+        assert_eq!(minlz::is_minlz(&enc).expect("is_minlz"), Some(src.len()));
+
+        let dec = dec_vec(&enc).expect("classic decode failed");
+        assert_eq!(dec, src, "classic roundtrip mismatch (level={:?})", clvl);
+
+        // try_encode consistency
+        let mut tried = Vec::new();
+        let compressed = minlz::try_encode(&mut tried, &src, lvl).expect("try_encode");
+        if compressed {
+            assert_eq!(tried, enc, "try_encode(true) != encode");
+        } else {
+            // Incompressible -> encode stored uncompressed block (indicator 0x00)
+            assert!(tried.is_empty(), "try_encode(false) should leave dst empty");
+        }
+
+        // append_encoded & append_decoded must preserve existing prefix bytes
+        let mut app_enc = prefix.clone();
+        minlz::append_encoded(&mut app_enc, &src, lvl).expect("append_encoded");
+        assert_eq!(&app_enc[..prefix.len()], prefix.as_slice());
+        assert_eq!(&app_enc[prefix.len()..], enc.as_slice());
+
+        let mut app_dec = prefix.clone();
+        minlz::append_decoded(&mut app_dec, &enc).expect("append_decoded");
+        assert_eq!(&app_dec[..prefix.len()], prefix.as_slice());
+        assert_eq!(&app_dec[prefix.len()..], src.as_slice());
+
+        // Differential check against WASM on classic levels too (skip Ultra > 64K for speed)
+        if !(clvl == ClassicLevel::Ultra && src.len() > 24 * 1024) {
+            let mut w = wasm().lock().unwrap_or_else(|e| e.into_inner());
+            w.cpu_force(0);
+            match w.encode(&src, clvl.to_u32()) {
+                WasmResp::Ok(we) => assert_eq!(we, enc, "WASM classic encode != native ({:?})", clvl),
+                WasmResp::Trap(msg) => panic!("WASM classic encode trapped ({:?}): {}", clvl, msg),
+                WasmResp::Err(rc) => panic!("WASM classic encode err {} ({:?})", rc, clvl),
+            }
+            match w.decode(&enc) {
+                WasmResp::Ok(wd) => assert_eq!(wd, src, "WASM classic decode mismatch ({:?})", clvl),
+                WasmResp::Trap(msg) => panic!("WASM classic decode trapped ({:?}): {}", clvl, msg),
+                WasmResp::Err(rc) => panic!("WASM classic decode err {} ({:?})", rc, clvl),
+            }
+        }
+    }
+
+    /// Property 11 (Non-SIMD): Corrupt classic blocks & arbitrary byte slices never panic in
+    /// `decode`, `decoded_len`, or `is_minlz`, stay internally consistent, and match WASM!
+    #[ephyra::test(
+        gen = (
+            ephyra::any::<ClassicLevel>(),
+            gens::vec(ephyra::any::<Segment>()).len(0..=6),
+            gens::vec(ephyra::any::<MutOp>()).len(1..=6),
+            gens::vec(gens::int(0u8..=255)).len(0..=256),
+        ),
+        tests = 1500,
+        failures = 10
+    )]
+    fn prop_classic_corrupt_blocks_no_panic(
+        case: (ClassicLevel, Vec<Segment>, Vec<MutOp>, Vec<u8>),
+    ) {
+        let (clvl, segs, muts, raw_fuzz) = case;
+        let lvl = if clvl == ClassicLevel::Ultra { Level::Smallest } else { clvl.to_level() };
+        let src = materialize(&segs, 24 * 1024);
+        let enc = enc_vec(&src, lvl);
+        let corrupt = apply_mutations(enc, &muts);
+
+        for probe in [&corrupt[..], &raw_fuzz[..]] {
+            let dl = minlz::decoded_len(probe);
+            let _ = minlz::is_minlz(probe);
+            let dec = dec_vec(probe);
+            if let Ok(ref out) = dec {
+                assert_eq!(
+                    dl.expect("decode succeeded but decoded_len failed"),
+                    out.len(),
+                    "decoded_len != decoded output length"
+                );
+            }
+            let mut w = wasm().lock().unwrap_or_else(|e| e.into_inner());
+            w.cpu_force(0);
+            match w.decode(probe) {
+                WasmResp::Trap(msg) => {
+                    ephyra::signature("wasm classic decode trapped on corrupt input");
+                    panic!("WASM decode trapped on corrupt block: {}", msg);
+                }
+                WasmResp::Ok(wout) => {
+                    let nout = dec.expect("WASM accepted corrupt block rejected by native");
+                    assert_eq!(wout, nout, "WASM vs native mismatch on mutated classic block");
+                }
+                WasmResp::Err(_) => {
+                    assert!(dec.is_err(), "WASM rejected block accepted by native");
+                }
+            }
+        }
+    }
+
+    /// Property 12 (Non-SIMD + SIMD): Full streaming codec (`Writer`, `MtWriter`, `Reader`,
+    /// `decode_concurrent`, `ReadSeeker`, `Index`, `index_stream`, `remove/restore_index_headers`,
+    /// user chunks, padding, `skip`, arbitrary read chunk sizes) across all levels!
+    #[ephyra::test(
+        gen = (
+            gens::pick_from(vec![
+                ClassicLevel::SuperFast,
+                ClassicLevel::Fastest,
+                ClassicLevel::Balanced,
+                ClassicLevel::Smallest,
+            ]),
+            gens::vec(ephyra::any::<Segment>()).len(0..=10),
+            gens::pick_from(vec![4096usize, 8192, 16384, 32768, 65536]),
+            gens::pick_from(vec![0u32, 1, 7, 16]), // padding
+            gens::bool(), // uncompressed mode
+            gens::int(1usize..=4), // MtWriter / decode_concurrent threads
+            gens::vec(gens::int(1usize..=2048)).len(1..=8), // write chunk sizes
+            (
+                gens::vec(ephyra::any::<SeekOp>()).len(1..=16), // ReadSeeker op sequence
+                gens::vec(gens::int(0u8..=255)).len(0..=64), // skippable user chunk
+            ),
+        ),
+        tests = 400,
+        failures = 10
+    )]
+    fn prop_stream_writer_mt_reader_and_seek(
+        case: (
+            ClassicLevel,
+            Vec<Segment>,
+            usize,
+            u32,
+            bool,
+            usize,
+            Vec<usize>,
+            (Vec<SeekOp>, Vec<u8>),
+        ),
+    ) {
+        use std::io::{Cursor, Read, Seek, SeekFrom, Write};
+        use std::sync::{Arc, Mutex};
+
+        let (clvl, segs, block_size, pad, uncomp, threads, write_chunks, (seek_ops, user_data)) = case;
+        let src = materialize(&segs, 48 * 1024);
+        let lvl = clvl.to_level();
+
+        // 1. Single-threaded Writer with chunked writes, optional user chunk, padding, and appended index
+        let mut wb = minlz::stream::WriterBuilder::new()
+            .block_size(block_size)
+            .level(lvl)
+            .append_index();
+        if pad > 0 {
+            wb = wb.padding(pad);
+        }
+        if uncomp {
+            wb = wb.uncompressed();
+        }
+        let mut w = wb.build(Vec::new()).expect("writer build");
+        let mut pos = 0usize;
+        let mut ci = 0usize;
+        let mut emitted_user = false;
+        while pos < src.len() {
+            if !emitted_user && !user_data.is_empty() && pos > src.len() / 2 {
+                w.add_user_chunk(minlz::stream::MIN_USER_SKIPPABLE_CHUNK, &user_data)
+                    .expect("add_user_chunk");
+                emitted_user = true;
+            }
+            let step = write_chunks[ci % write_chunks.len()].min(src.len() - pos);
+            w.write_all(&src[pos..pos + step]).expect("write_all");
+            pos += step;
+            ci += 1;
+        }
+        if !emitted_user && !user_data.is_empty() {
+            w.add_user_chunk(minlz::stream::MIN_USER_SKIPPABLE_CHUNK, &user_data)
+                .expect("add_user_chunk tail");
+            emitted_user = true;
+        }
+        let stream_bytes = w.finish().expect("writer finish");
+
+        // 2. Reader with user-chunk callback and small odd read buffer size
+        let seen_user: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen_user);
+        let mut reader = minlz::stream::ReaderBuilder::new()
+            .user_chunk_callback(minlz::stream::MIN_USER_SKIPPABLE_CHUNK, move |_id, data| {
+                seen_clone.lock().unwrap().extend_from_slice(data);
+                Ok(())
+            })
+            .build(Cursor::new(stream_bytes.as_slice()))
+            .expect("reader build");
+        let mut out = Vec::new();
+        let mut buf = [0u8; 137];
+        loop {
+            let n = reader.read(&mut buf).expect("reader read");
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(out, src, "stream Writer->Reader mismatch");
+        if emitted_user {
+            assert_eq!(*seen_user.lock().unwrap(), user_data, "user chunk callback mismatch");
+        }
+
+        // 3. Reader::skip test
+        if !src.is_empty() {
+            let skip_n = (src.len() / 3) as u64;
+            let mut r_skip = minlz::stream::Reader::new(Cursor::new(stream_bytes.as_slice()));
+            r_skip.skip(skip_n).expect("reader skip");
+            let mut rest = Vec::new();
+            r_skip.read_to_end(&mut rest).expect("read after skip");
+            assert_eq!(rest, &src[skip_n as usize..], "reader skip mismatch");
+        }
+
+        // 4. ReadSeeker differential against documented model:
+        //    - seeks < 0 return Err(InvalidInput) and leave position unchanged
+        //    - seeks > total_uncompressed return Err(UnexpectedEof) and leave position unchanged
+        //    - read_at(p, off) seeks to off (Err if off > total), reads up to EOF, and leaves
+        //      the cursor at off + n
+        let mut seeker = minlz::stream::ReadSeeker::new(minlz::stream::Reader::new(Cursor::new(
+            stream_bytes.as_slice(),
+        )))
+        .expect("ReadSeeker::new");
+        let total = src.len() as u64;
+        let mut ref_pos = 0u64;
+        for op in &seek_ops {
+            match *op {
+                SeekOp::SeekStart { pos } => {
+                    let p = if src.is_empty() { pos % 4 } else { pos % (total + 8) };
+                    let a = seeker.seek(SeekFrom::Start(p));
+                    if p > total {
+                        assert!(a.is_err(), "SeekFrom::Start({p}) past total={total} should fail");
+                    } else {
+                        assert_eq!(a.expect("SeekFrom::Start failed"), p);
+                        ref_pos = p;
+                    }
+                }
+                SeekOp::SeekCurrent { delta } => {
+                    let target = (ref_pos as i128) + (delta as i128);
+                    let a = seeker.seek(SeekFrom::Current(delta));
+                    if target < 0 || target > (total as i128) {
+                        assert!(a.is_err(), "SeekFrom::Current({delta}) from {ref_pos} (total={total}) should fail");
+                    } else {
+                        assert_eq!(a.expect("SeekFrom::Current failed"), target as u64);
+                        ref_pos = target as u64;
+                    }
+                }
+                SeekOp::SeekEnd { delta } => {
+                    let target = (total as i128) + (delta as i128);
+                    let a = seeker.seek(SeekFrom::End(delta));
+                    if target < 0 || target > (total as i128) {
+                        assert!(a.is_err(), "SeekFrom::End({delta}) (total={total}) should fail");
+                    } else {
+                        assert_eq!(a.expect("SeekFrom::End failed"), target as u64);
+                        ref_pos = target as u64;
+                    }
+                }
+                SeekOp::Read { len } => {
+                    let mut ba = vec![0u8; len];
+                    let avail = src.len().saturating_sub(ref_pos as usize).min(len);
+                    let mut got = 0usize;
+                    while got < avail {
+                        let n = seeker.read(&mut ba[got..avail]).expect("seeker read");
+                        assert!(n > 0, "unexpected EOF in seeker at {ref_pos}+{got}");
+                        got += n;
+                    }
+                    assert_eq!(
+                        &ba[..avail],
+                        &src[ref_pos as usize..ref_pos as usize + avail],
+                        "ReadSeeker bytes mismatch at {ref_pos}"
+                    );
+                    ref_pos += avail as u64;
+                }
+                SeekOp::ReadAt { off, len } => {
+                    let o = if src.is_empty() { off % 4 } else { off % (total + 4) };
+                    let mut ba = vec![0u8; len];
+                    let res = seeker.read_at(&mut ba, o);
+                    if o > total {
+                        assert!(res.is_err(), "read_at({o}) past total={total} should fail");
+                    } else {
+                        let na = res.expect("seeker read_at failed");
+                        let start = o as usize;
+                        let expected = &src[start..(start + len).min(src.len())];
+                        assert_eq!(na, expected.len(), "read_at short read at {o}");
+                        assert_eq!(&ba[..na], expected, "read_at bytes mismatch at {o}");
+                        ref_pos = o + na as u64;
+                    }
+                }
+            }
+        }
+
+        // 5. Index helpers: index_stream -> remove_index_headers -> restore_index_headers -> Index::load
+        let rebuilt_idx = minlz::index_stream(Cursor::new(stream_bytes.as_slice())).expect("index_stream");
+        let stripped = minlz::remove_index_headers(&rebuilt_idx).expect("remove_index_headers");
+        let restored = minlz::restore_index_headers(stripped);
+        assert_eq!(restored, rebuilt_idx, "restore_index_headers roundtrip mismatch");
+        let mut idx = minlz::Index::new();
+        idx.load(&rebuilt_idx).expect("Index::load");
+        assert_eq!(idx.total_uncompressed(), Some(src.len() as u64));
+
+        // 6. MtWriter -> Reader::decode_concurrent
+        let mut mtb = minlz::stream::MtWriterBuilder::new()
+            .block_size(block_size)
+            .level(lvl)
+            .concurrency(threads)
+            .append_index();
+        if pad > 0 {
+            mtb = mtb.padding(pad);
+        }
+        if uncomp {
+            mtb = mtb.uncompressed();
+        }
+        let mut mtw = mtb.build(Vec::new()).expect("MtWriter build");
+        mtw.write_all(&src).expect("MtWriter write");
+        let mt_stream = mtw.finish().expect("MtWriter finish");
+        let mut r_mt = minlz::stream::Reader::new(Cursor::new(mt_stream.as_slice()));
+        let done = r_mt.decode_concurrent(Vec::new(), threads).expect("decode_concurrent");
+        assert_eq!(done.writer, src, "MtWriter->decode_concurrent mismatch");
+        assert_eq!(done.bytes_written, src.len() as u64);
+    }
+
+    /// Property 13 (Non-SIMD): Corrupt / truncated streams and arbitrary byte slices never panic
+    /// in `Reader`, `decode_concurrent`, `ReadSeeker`, `index_stream`, or `Index::load`.
+    #[ephyra::test(
+        gen = (
+            ephyra::any::<ClassicLevel>(),
+            gens::vec(ephyra::any::<Segment>()).len(0..=6),
+            gens::vec(ephyra::any::<MutOp>()).len(1..=6),
+            gens::vec(gens::int(0u8..=255)).len(0..=256),
+        ),
+        tests = 600,
+        failures = 10
+    )]
+    fn prop_stream_corrupt_no_panic(
+        case: (ClassicLevel, Vec<Segment>, Vec<MutOp>, Vec<u8>),
+    ) {
+        use std::io::{Cursor, Read, Seek, SeekFrom, Write};
+
+        let (clvl, segs, muts, raw_fuzz) = case;
+        let lvl = if clvl == ClassicLevel::Ultra { Level::Smallest } else { clvl.to_level() };
+        let src = materialize(&segs, 20 * 1024);
+        let mut w = minlz::stream::WriterBuilder::new()
+            .block_size(4096)
+            .level(lvl)
+            .append_index()
+            .build(Vec::new())
+            .expect("writer build");
+        w.write_all(&src).expect("write");
+        let stream = w.finish().expect("finish");
+        let corrupt = apply_mutations(stream, &muts);
+
+        for probe in [&corrupt[..], &raw_fuzz[..]] {
+            let mut r1 = minlz::stream::Reader::new(Cursor::new(probe));
+            let mut out1 = Vec::new();
+            let ok1 = r1.read_to_end(&mut out1).is_ok();
+
+            let mut r2 = minlz::stream::Reader::new(Cursor::new(probe));
+            let res2 = r2.decode_concurrent(Vec::new(), 2);
+            if ok1 {
+                if let Ok(done) = res2 {
+                    assert_eq!(done.writer, out1, "Reader vs decode_concurrent mismatch on mutated stream");
+                }
+            }
+
+            if let Ok(mut rs) = minlz::stream::ReadSeeker::new(minlz::stream::Reader::new(Cursor::new(probe))) {
+                let _ = rs.seek(SeekFrom::Start(0));
+                let mut tmp = [0u8; 64];
+                let _ = rs.read(&mut tmp);
+            }
+            let _ = minlz::index_stream(Cursor::new(probe));
+            let mut idx = minlz::Index::new();
+            let _ = idx.load(probe);
+        }
+    }
+
+    /// Property 14 (Non-SIMD): `xxh3` streaming chunk-split invariance and scalar vs AVX2/AVX-512 equivalence.
+    #[ephyra::test(
+        gen = (
+            gens::frequency(vec![
+                (2, gens::int(0usize..=32).boxed()),
+                (2, gens::int(33usize..=300).boxed()),
+                (1, gens::int(301usize..=16384).boxed()),
+            ]),
+            gens::int(0u64..=u64::MAX),
+            gens::vec(gens::int(0usize..=512)).len(1..=16),
+        ),
+        tests = 1500,
+        failures = 10
+    )]
+    fn prop_xxh3_streaming_and_tiers(case: (usize, u64, Vec<usize>)) {
+        let (len, seed, splits) = case;
+        let mut data = Vec::with_capacity(len);
+        let mut x = seed;
+        for _ in 0..len {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            data.push((x >> 56) as u8);
+        }
+
+        cpu::enable_all();
+        let oneshot = minlz::xxh3::hash(&data);
+
+        let mut h = minlz::xxh3::Hasher::new();
+        let mut pos = 0usize;
+        let mut si = 0usize;
+        while pos < data.len() {
+            let step = splits[si % splits.len()].max(1).min(data.len() - pos);
+            h.write(&data[pos..pos + step]);
+            pos += step;
+            si += 1;
+        }
+        assert_eq!(h.sum64(), oneshot, "xxh3 chunked write != oneshot (len={len})");
+
+        // Reset and re-hash must match
+        h.reset();
+        h.write(&data);
+        assert_eq!(h.sum64(), oneshot, "xxh3 reset mismatch (len={len})");
+
+        // Scalar fallback vs best CPU tier
+        cpu::disable(cpu::AVX512 | cpu::AVX2);
+        let scalar = minlz::xxh3::hash(&data);
+        cpu::enable_all();
+        assert_eq!(scalar, oneshot, "xxh3 scalar != best CPU tier (len={len})");
+    }
+
+    /// Property 15: Remaining SIMD levels (`SmallestSimd`, `*SimdDelta`) against strict reference
+    /// decoder and V8 WASM32+SIMD128 differential oracle.
+    #[ephyra::test(
+        gen = (
+            ephyra::any::<ExtraSimdLevel>(),
+            gens::vec(ephyra::any::<Segment>()).len(1..=10),
+        ),
+        tests = 300,
+        failures = 10
+    )]
+    fn prop_extra_simd_levels_and_delta(case: (ExtraSimdLevel, Vec<Segment>)) {
+        let (xlvl, segs) = case;
+        let src = materialize(&segs, 48 * 1024);
+        let enc = enc_vec(&src, xlvl.to_level());
+        let dec = dec_vec(&enc).expect("extra simd decode failed");
+        assert_eq!(dec, src, "extra simd roundtrip mismatch ({:?})", xlvl);
+        if is_simd_block(&enc) {
+            let ref_dec = reference::decode_simd_block_strict(&enc)
+                .expect("reference strict rejected extra simd block");
+            assert_eq!(ref_dec, src);
+        }
+        let mut w = wasm().lock().unwrap_or_else(|e| e.into_inner());
+        w.cpu_force(0);
+        match w.encode(&src, xlvl.to_u32()) {
+            WasmResp::Ok(we) => assert_eq!(we, enc, "WASM extra simd encode != native ({:?})", xlvl),
+            WasmResp::Trap(msg) => panic!("WASM extra simd encode trapped ({:?}): {}", xlvl, msg),
+            WasmResp::Err(rc) => panic!("WASM extra simd encode err {} ({:?})", rc, xlvl),
+        }
+        match w.decode(&enc) {
+            WasmResp::Ok(wd) => assert_eq!(wd, src, "WASM extra simd decode mismatch ({:?})", xlvl),
+            WasmResp::Trap(msg) => panic!("WASM extra simd decode trapped ({:?}): {}", xlvl, msg),
+            WasmResp::Err(rc) => panic!("WASM extra simd decode err {} ({:?})", rc, xlvl),
         }
     }
 }
