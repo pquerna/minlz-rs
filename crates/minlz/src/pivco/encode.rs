@@ -294,6 +294,13 @@ fn histogram_u16(hist: &mut [u64; 256], src: &[u8]) {
 
 /// 4-way `u16` histogram writing directly into `hist[..syms]` (for `M` a power of two >= `syms`).
 fn histogram_set_u16<const M: usize>(hist: &mut [u64; 256], src: &[u8], syms: usize) {
+    if src.len() < 128 {
+        hist[..syms].fill(0);
+        for &b in src {
+            hist[usize::from(b) & (M - 1)] += 1;
+        }
+        return;
+    }
     let mut c = [[0u16; M]; 4];
     let mask = M - 1;
     let (chunks, rest) = src.as_chunks::<16>();
@@ -321,8 +328,11 @@ fn histogram_set_u16<const M: usize>(hist: &mut [u64; 256], src: &[u8], syms: us
     let mut i = 0usize;
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
     {
-        use core::arch::wasm32::{i16x8_add, u16x8_extract_lane, v128_load};
-        // SAFETY: src.len() <= u16::MAX so the sum of all 4 counters fits in u16; i + 8 <= M.
+        use core::arch::wasm32::{
+            i16x8_add, u32x4_extend_high_u16x8, u32x4_extend_low_u16x8, u64x2_extend_high_u32x4,
+            u64x2_extend_low_u32x4, v128_load, v128_store,
+        };
+        // SAFETY: src.len() <= u16::MAX so the sum of all 4 counters fits in u16; i + 8 <= syms <= M.
         unsafe {
             let (p0, p1, p2, p3) = (
                 c[0].as_ptr(),
@@ -335,14 +345,12 @@ fn histogram_set_u16<const M: usize>(hist: &mut [u64; 256], src: &[u8], syms: us
                 let s01 = i16x8_add(v128_load(p0.add(i).cast()), v128_load(p1.add(i).cast()));
                 let s23 = i16x8_add(v128_load(p2.add(i).cast()), v128_load(p3.add(i).cast()));
                 let s = i16x8_add(s01, s23);
-                *hp.add(i) = u64::from(u16x8_extract_lane::<0>(s));
-                *hp.add(i + 1) = u64::from(u16x8_extract_lane::<1>(s));
-                *hp.add(i + 2) = u64::from(u16x8_extract_lane::<2>(s));
-                *hp.add(i + 3) = u64::from(u16x8_extract_lane::<3>(s));
-                *hp.add(i + 4) = u64::from(u16x8_extract_lane::<4>(s));
-                *hp.add(i + 5) = u64::from(u16x8_extract_lane::<5>(s));
-                *hp.add(i + 6) = u64::from(u16x8_extract_lane::<6>(s));
-                *hp.add(i + 7) = u64::from(u16x8_extract_lane::<7>(s));
+                let lo32 = u32x4_extend_low_u16x8(s);
+                let hi32 = u32x4_extend_high_u16x8(s);
+                v128_store(hp.add(i).cast(), u64x2_extend_low_u32x4(lo32));
+                v128_store(hp.add(i + 2).cast(), u64x2_extend_high_u32x4(lo32));
+                v128_store(hp.add(i + 4).cast(), u64x2_extend_low_u32x4(hi32));
+                v128_store(hp.add(i + 6).cast(), u64x2_extend_high_u32x4(hi32));
                 i += 8;
             }
         }
@@ -386,26 +394,47 @@ impl EncWalk<'_> {
             self.pos += tb;
             return;
         }
+        if kind == KIND_BOTH {
+            // Leaf pair has no children. Wasm and Generic part_none write exactly nb bytes
+            // with no RANK_SLACK overhang, so write directly to out (skip staging + copy).
+            let nb = n.div_ceil(8);
+            if matches!(tier, Tier::Wasm | Tier::Generic) {
+                tier.part_none(ranks, &mut self.out[self.pos..self.pos + nb], r.param);
+            } else {
+                let bm = &mut self.stage[depth * BS..(depth + 1) * BS];
+                tier.part_none(ranks, bm, r.param);
+                self.out[self.pos..self.pos + nb].copy_from_slice(&bm[..nb]);
+            }
+            self.pos += nb;
+            return;
+        }
         let bm = &mut self.stage[depth * BS..(depth + 1) * BS];
         let nr = match kind {
-            KIND_BOTH => tier.part_none(ranks, bm, r.param),
             KIND_LEAF_LEFT => tier.part_right(ranks, tmp, bm, r.param),
             _ => tier.part_full(ranks, tmp, bm, r.param),
         };
         let nl = n - nr;
-        if kind != KIND_BOTH {
-            self.out[self.pos..self.pos + 2].copy_from_slice(&(nr as u16).to_le_bytes());
-            self.pos += 2;
-            // The right ranks are tmp[..nr]; deeper nodes stack theirs after them.
-            let (rr, sub) = tmp.split_at_mut(nr);
-            let right = rec + usize::from(r.right);
-            if kind == KIND_LEAF_LEFT {
+        self.out[self.pos..self.pos + 2].copy_from_slice(&(nr as u16).to_le_bytes());
+        self.pos += 2;
+        // The right ranks are tmp[..nr]; deeper nodes stack theirs after them.
+        let (rr, sub) = tmp.split_at_mut(nr);
+        let right = rec + usize::from(r.right);
+        if kind == KIND_LEAF_LEFT {
+            if nr > 0 {
                 self.node(rec + 1, rr, sub, depth + 1);
-            } else if nr > nl {
+            }
+        } else if nr > nl {
+            if nr > 0 {
                 self.node(right, rr, sub, depth + 1);
+            }
+            if nl > 0 {
                 self.node(rec + 1, &mut ranks[..nl], sub, depth + 1);
-            } else {
+            }
+        } else {
+            if nl > 0 {
                 self.node(rec + 1, &mut ranks[..nl], sub, depth + 1);
+            }
+            if nr > 0 {
                 self.node(right, rr, sub, depth + 1);
             }
         }

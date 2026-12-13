@@ -82,7 +82,10 @@ impl<'a> Encoder<'a> {
         let mut cv = unsafe { load64(src, s) };
         let mut repeat = 1;
         'outer: loop {
-            let mut candidate;
+            let mut candidate = 0;
+            let mut is_rep = false;
+            // Keep the inner search loop call-free so repeat/next_emit stay loop-invariant
+            // without caller-saved spills in V8 TurboFan.
             loop {
                 let next_s = s + ((s - next_emit) >> SKIP_LOG) + 4;
                 if next_s > s_limit {
@@ -99,46 +102,24 @@ impl<'a> Encoder<'a> {
                 // so at most s.
                 if (cv >> (CHECK_REP * 8)) as u32 == unsafe { load32(src, s - repeat + CHECK_REP) }
                 {
-                    let mut base = s + CHECK_REP;
-                    let i = base - repeat;
-                    // SAFETY: i < base <= s + 1.
-                    base -= unsafe { match_back(src, base, i, i.min(base - next_emit)) };
-                    let candidate = s - repeat + 4 + CHECK_REP;
-                    s += 4 + CHECK_REP;
-                    // SAFETY: candidate < s <= src.len().
-                    s = unsafe { match_fwd8(src, s, candidate) };
-                    if self.fast(src, next_emit, base, s, repeat) {
-                        self.put_lits(src, next_emit, base - next_emit);
-                        let t = 1 | self.put_ll(base - next_emit);
-                        if self.put_match(t, repeat, s - base) {
-                            self.end_chunk();
-                        }
-                    } else {
-                        self.emit_repeat_lits(&src[next_emit..base], s - base);
-                        repeat = self.rep;
-                    }
-                    next_emit = s;
-                    if s >= s_limit {
-                        break 'outer;
-                    }
-                    // SAFETY: s < s_limit.
-                    cv = unsafe { load64(src, s) };
-                    continue;
+                    is_rep = true;
+                    break;
                 }
 
                 // SAFETY: the table holds 0 or positions below s_limit.
                 if cv as u32 == unsafe { load32(src, candidate) } {
                     break;
                 }
-                let hash2 = hash6(cv >> 16, table_bits) as usize;
-                candidate = table[hash2].get();
                 // SAFETY: as candidate.
                 if (cv >> 8) as u32 == unsafe { load32(src, candidate2) } {
+                    let hash2 = hash6(cv >> 16, table_bits) as usize;
                     table[hash2] = E::new(s + 2);
                     candidate = candidate2;
                     s += 1;
                     break;
                 }
+                let hash2 = hash6(cv >> 16, table_bits) as usize;
+                candidate = table[hash2].get();
                 table[hash2] = E::new(s + 2);
                 // SAFETY: as above.
                 if (cv >> 16) as u32 == unsafe { load32(src, candidate) } {
@@ -148,6 +129,34 @@ impl<'a> Encoder<'a> {
                 // SAFETY: next_s <= s_limit.
                 cv = unsafe { load64(src, next_s) };
                 s = next_s;
+            }
+
+            if is_rep {
+                let mut base = s + CHECK_REP;
+                let i = base - repeat;
+                // SAFETY: i < base <= s + 1.
+                base -= unsafe { match_back(src, base, i, i.min(base - next_emit)) };
+                let cand = s - repeat + 4 + CHECK_REP;
+                s += 4 + CHECK_REP;
+                // SAFETY: cand < s <= src.len().
+                s = unsafe { match_fwd8(src, s, cand) };
+                if self.fast(src, next_emit, base, s, repeat) {
+                    self.put_lits(src, next_emit, base - next_emit);
+                    let t = 1 | self.put_ll(base - next_emit);
+                    if self.put_match(t, repeat, s - base) {
+                        self.end_chunk();
+                    }
+                } else {
+                    self.emit_repeat_lits(&src[next_emit..base], s - base);
+                    repeat = self.rep;
+                }
+                next_emit = s;
+                if s >= s_limit {
+                    break 'outer;
+                }
+                // SAFETY: s < s_limit.
+                cv = unsafe { load64(src, s) };
+                continue;
             }
 
             // SAFETY: candidate < s.

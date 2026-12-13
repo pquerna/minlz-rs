@@ -1415,55 +1415,101 @@ impl Table {
             "empty histogram"
         );
         self.mode = CODE_LENS;
-        let lens = self.lens;
-        self.set_nibbles(&lens[..syms]);
+        self.n = pack_nibbles(&mut self.b, &self.lens[..syms]);
     }
 
     /// Sets t to the class lengths of h for layout k (SPEC_SIMD.md 2.3). The values of the stream
     /// are below syms.
     pub(super) fn set_class(&mut self, k: usize, h: &[u64; 256], syms: usize) {
-        let mut cl = [0u8; 24];
+        let mut cl = [0u8; 32];
         let n;
         if k == TOK {
-            n = tok_class_lens(h, &mut cl, &mut self.lens);
+            let mut cl24 = [0u8; 24];
+            n = tok_class_lens(h, &mut cl24, &mut self.lens);
+            cl[..n].copy_from_slice(&cl24[..n]);
         } else {
             let lay = &LAYOUTS[k];
-            let (mut w, mut lim) = ([0u64; 24], [0u8; 24]);
+            let mut w = [0u64; 24];
             for (v, &c) in lay.class[..syms].iter().enumerate() {
                 if c != 0xff {
                     w[c as usize] += h[v];
-                    lim[c as usize] = lim[c as usize].max(lay.inlen[v]);
                 }
             }
             n = lay.n;
-            for l in &mut lim[..n] {
-                *l = pivco::MAX_CODE_LEN as u8 - *l;
+            limited_lens(&w[..n], &lay.lim[..n], &mut cl[..n]);
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+            {
+                use core::arch::wasm32::{
+                    i8x16_add, i8x16_eq, i8x16_splat, i8x16_sub, i8x16_swizzle, u8x16_splat,
+                    v128_andnot, v128_load, v128_or, v128_store,
+                };
+                // SAFETY: lay.class/lay.inlen have 256 bytes with lay.class[syms..] == 0xff
+                // (which i8x16_swizzle zeroes). Zero trailing bytes past end if end < 256.
+                unsafe {
+                    let cl0 = v128_load(cl.as_ptr().cast());
+                    let zero = i8x16_splat(0);
+                    let cp = lay.class.as_ptr();
+                    let ip = lay.inlen.as_ptr();
+                    let lp = self.lens.as_mut_ptr();
+                    let end = (syms + 15) & !15;
+                    let mut v = 0usize;
+                    if n <= 16 {
+                        while v < end {
+                            let c = v128_load(cp.add(v).cast());
+                            let x = i8x16_swizzle(cl0, c);
+                            let inl = v128_load(ip.add(v).cast());
+                            let out = v128_andnot(i8x16_add(x, inl), i8x16_eq(x, zero));
+                            v128_store(lp.add(v).cast(), out);
+                            v += 16;
+                        }
+                    } else {
+                        let cl1 = v128_load(cl.as_ptr().add(16).cast());
+                        let s16 = u8x16_splat(16);
+                        while v < end {
+                            let c = v128_load(cp.add(v).cast());
+                            let x = v128_or(
+                                i8x16_swizzle(cl0, c),
+                                i8x16_swizzle(cl1, i8x16_sub(c, s16)),
+                            );
+                            let inl = v128_load(ip.add(v).cast());
+                            let out = v128_andnot(i8x16_add(x, inl), i8x16_eq(x, zero));
+                            v128_store(lp.add(v).cast(), out);
+                            v += 16;
+                        }
+                    }
+                    while v < 256 {
+                        v128_store(lp.add(v).cast(), zero);
+                        v += 16;
+                    }
+                }
             }
-            limited_lens(&w[..n], &lim[..n], &mut cl[..n]);
-            self.lens = [0; 256];
-            for (v, &c) in lay.class[..syms].iter().enumerate() {
-                if c != 0xff {
-                    let clc = cl[c as usize];
-                    if clc != 0 {
-                        self.lens[v] = clc + lay.inlen[v];
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
+            {
+                self.lens = [0; 256];
+                for (v, &c) in lay.class[..syms].iter().enumerate() {
+                    if c != 0xff {
+                        let clc = cl[c as usize];
+                        if clc != 0 {
+                            self.lens[v] = clc + lay.inlen[v];
+                        }
                     }
                 }
             }
         }
         self.mode = if k == DELTA { DELTA_LENS } else { CLASS_LENS };
-        self.set_nibbles(&cl[..n]);
+        self.n = pack_nibbles(&mut self.b, &cl[..n]);
     }
+}
 
-    fn set_nibbles(&mut self, l: &[u8]) {
-        let pairs = l.len() >> 1;
-        for i in 0..pairs {
-            self.b[i] = l[2 * i] | (l[2 * i + 1] << 4);
-        }
-        if l.len() & 1 != 0 {
-            self.b[pairs] = l[l.len() - 1];
-        }
-        self.n = pairs + (l.len() & 1);
+fn pack_nibbles(b: &mut [u8], l: &[u8]) -> usize {
+    let pairs = l.len() >> 1;
+    for i in 0..pairs {
+        b[i] = l[2 * i] | (l[2 * i + 1] << 4);
     }
+    if l.len() & 1 != 0 {
+        b[pairs] = l[l.len() - 1];
+    }
+    pairs + (l.len() & 1)
 }
 
 /// Sets cl to the token class lengths of h (SPEC_SIMD.md A.4), and lens to the code lengths. It
