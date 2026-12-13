@@ -57,11 +57,12 @@ pub(crate) fn tok_stats(b: &[u8]) -> (usize, usize, usize, usize, usize, bool) {
     unsafe {
         while i < n {
             let v = ld16(p.add(i));
-            // Shifting a bit to lane bit 7 makes i8x16_bitmask count it.
-            lit += i8x16_bitmask(u8x16_shl(v, 6)).count_ones() as usize;
-            rep += i8x16_bitmask(u8x16_shl(v, 7)).count_ones() as usize;
+            // Shifting a bit to lane bit 7 makes i8x16_bitmask count it. i16x8_shl moves the same
+            // bit into bit 7 of both even and odd bytes without needing the byte-shift mask.
+            lit += i8x16_bitmask(i16x8_shl(v, 6)).count_ones() as usize;
+            rep += i8x16_bitmask(i16x8_shl(v, 7)).count_ones() as usize;
             // Tokens 132..135 have bits 7 and 2 set.
-            esc += i8x16_bitmask(v128_and(u8x16_shl(v, 5), v)).count_ones() as usize;
+            esc += i8x16_bitmask(v128_and(i16x8_shl(v, 5), v)).count_ones() as usize;
             bad |= i8x16_bitmask(u8x16_gt(v, u8x16_splat(135))) != 0;
             out = sum16(u8x16_shr(v, 2), out);
             i += 16;
@@ -212,112 +213,71 @@ unsafe fn store_delta_short(dst: *mut u8, r: usize, a: v128, b: v128) {
     }
 }
 
-/// Copies the remaining `32..ll` literals of an escaped literal run (`ll == 33 + esc`).
+/// Copies `rem` bytes (`rem > 0`) in 32-byte SIMD steps (used for escaped literal/match tails
+/// past the first 32 bytes). Takes only register values so callers never spill locals to the
+/// wasm shadow stack.
 #[cold]
 #[inline(never)]
-unsafe fn copy_lit_long(dst: *mut u8, lits: *const u8, escp: *const u8, gi: &mut usize) -> usize {
-    // SAFETY: the caller's stream counts cover esc[*gi], and rules 1 & 2 cover the 32-byte copies.
+unsafe fn copy_tail32(dst: *mut u8, src: *const u8, rem: usize) {
+    // SAFETY: rules 1, 2, 4 cover 32-byte copies up to rem + SLACK; src/dst don't overlap < 32.
     unsafe {
-        let e = *escp.add(*gi) as usize;
-        *gi += 1;
-        let ll = (MAX_LEN + 1) + e;
-        let mut j = 32;
-        while j < ll {
-            copy32(dst.add(j), lits.add(j));
-            j += 32;
-        }
-        ll
-    }
-}
-
-/// Copies the remaining `32..ml` bytes of an escaped flat match (`r >= 32`).
-#[cold]
-#[inline(never)]
-unsafe fn copy_match_long_flat(
-    dst: *mut u8,
-    src: *const u8,
-    escp: *const u8,
-    gi: &mut usize,
-) -> usize {
-    // SAFETY: rules 1 & 4 cover the 32-byte copies; r >= 32 so forward 32-byte copies match.
-    unsafe {
-        let e = *escp.add(*gi) as usize;
-        *gi += 1;
-        let ml = (MAX_LEN + 1) + e;
-        let mut j = 32;
-        while j < ml {
+        let mut j = 0;
+        while j < rem {
             copy32(dst.add(j), src.add(j));
             j += 32;
         }
-        ml
     }
 }
 
-/// Slow path of non-flat match copy: escaped match lengths (`ml > 32`) or overlapping matches
-/// (`r < ml`). Uses `PERM0`/`PERM1` swizzles for `1 <= r < 16` and two 16-byte steps for
-/// `16 <= r < 32` when `ml <= 32`. Matches `exec_go` byte-for-byte including `err = 1`.
+/// Copies an overlapping short match (`r < ml <= 32`) using `PERM0`/`PERM1` swizzles for
+/// `1 <= r < 16` and two sequential 16-byte copies for `16 <= r < 32`.
 #[cold]
 #[inline(never)]
-unsafe fn copy_match_slow(
-    dst: *mut u8,
-    r: usize,
-    mut ml: usize,
-    escp: *const u8,
-    gi: &mut usize,
-    err: &mut usize,
-) -> usize {
-    // SAFETY: r <= d keeps src in dst; rules 1 & 3 cover esc and dst writes (SLACK >= 64).
+unsafe fn copy_overlap_small(dst: *mut u8, r: usize) {
+    // SAFETY: r <= d keeps dst - r in bounds; SLACK >= 64 covers 32-byte writes at dst.
     unsafe {
-        if ml <= MAX_LEN {
-            if r == 0 {
-                // Degenerate zero-offset overlap (unreachable on valid streams): no-op copy.
-            } else if r < 16 {
-                let v = ld16(dst.sub(r));
-                v128_store(dst.cast(), i8x16_swizzle(v, ld16(PERM0.0[r].as_ptr())));
-                v128_store(
-                    dst.add(16).cast(),
-                    i8x16_swizzle(v, ld16(PERM1.0[r].as_ptr())),
-                );
-            } else {
-                // 16 <= r < ml <= 32: first 16 bytes do not overlap; second 16 read from <= dst+16.
-                let a = ld16(dst.sub(r));
-                v128_store(dst.cast(), a);
-                let b = ld16(dst.sub(r - 16));
-                v128_store(dst.add(16).cast(), b);
-            }
-            return ml;
+        if r == 0 {
+            return;
         }
-        ml += *escp.add(*gi) as usize;
-        *gi += 1;
-        if r < MAX_LEN {
-            *err = 1;
-            let src = dst.sub(r);
-            for j in 0..ml {
-                *dst.add(j) = *src.add(j);
-            }
+        if r < 16 {
+            let v = ld16(dst.sub(r));
+            v128_store(dst.cast(), i8x16_swizzle(v, ld16(PERM0.0[r].as_ptr())));
+            v128_store(
+                dst.add(16).cast(),
+                i8x16_swizzle(v, ld16(PERM1.0[r].as_ptr())),
+            );
         } else {
-            let src = dst.sub(r);
-            let mut j = 0;
-            while j < ml {
-                copy32(dst.add(j), src.add(j));
-                j += 32;
-            }
+            let a = ld16(dst.sub(r));
+            v128_store(dst.cast(), a);
+            let b = ld16(dst.sub(r - 16));
+            v128_store(dst.add(16).cast(), b);
         }
-        ml
     }
 }
 
-/// Runs one expanded operation; when `LOAD_RAW` is true, refreshes `*rw` from `rawp` at `pos`
-/// (57+ valid bits, enough for two consecutive offsets since max `nb = 20`).
+/// Byte-by-byte overlapping copy for invalid escaped matches with `r < 32` (caller sets `err=1`).
+#[cold]
+#[inline(never)]
+unsafe fn copy_overlap_bytes(dst: *mut u8, r: usize, ml: usize) {
+    // SAFETY: r <= d keeps src in dst; rule 1 covers dst writes.
+    unsafe {
+        let src = dst.sub(r);
+        for j in 0..ml {
+            *dst.add(j) = *src.add(j);
+        }
+    }
+}
+
+/// Runs one expanded operation using running `dp`/`litp` pointers and register-resident `gi`/`err`
+/// (no `&mut` escapes to `#[inline(never)]` helpers).
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn step_op<const DELTA: bool, const FLAT: bool, const LOAD_RAW: bool>(
-    dst: *mut u8,
-    lits: *const u8,
+    dst_base: *mut u8,
     rawp: *const u8,
     escp: *const u8,
-    d: &mut usize,
-    l: &mut usize,
+    dp: &mut *mut u8,
+    litp: &mut *const u8,
     last: &mut usize,
     gi: &mut usize,
     pos: &mut usize,
@@ -340,52 +300,71 @@ unsafe fn step_op<const DELTA: bool, const FLAT: bool, const LOAD_RAW: bool>(
             *rw >>= nb;
         }
 
-        let cur_d = *d;
-        let cur_l = *l;
-        let (la, lb) = (ld16(lits.add(cur_l)), ld16(lits.add(cur_l + 16)));
+        let cur_dp = *dp;
+        let cur_lp = *litp;
+        let (la, lb) = (ld16(cur_lp), ld16(cur_lp.add(16)));
         if DELTA {
+            let d = cur_dp.addr() - dst_base.addr();
             let r = if FLAT {
-                (*last).max(MAX_LEN).min(cur_d)
+                (*last).max(MAX_LEN).min(d)
             } else {
-                (*last).min(cur_d)
+                (*last).min(d)
             };
             if FLAT || r >= MAX_LEN {
-                let rf = dst.add(cur_d - r);
-                v128_store(dst.add(cur_d).cast(), i8x16_add(la, ld16(rf)));
-                v128_store(dst.add(cur_d + 16).cast(), i8x16_add(lb, ld16(rf.add(16))));
+                let rf = cur_dp.sub(r);
+                v128_store(cur_dp.cast(), i8x16_add(la, ld16(rf)));
+                v128_store(cur_dp.add(16).cast(), i8x16_add(lb, ld16(rf.add(16))));
             } else {
-                store_delta_short(dst.add(cur_d), r, la, lb);
+                store_delta_short(cur_dp, r, la, lb);
             }
         } else {
-            v128_store(dst.add(cur_d).cast(), la);
-            v128_store(dst.add(cur_d + 16).cast(), lb);
+            v128_store(cur_dp.cast(), la);
+            v128_store(cur_dp.add(16).cast(), lb);
         }
         if ll > MAX_LEN {
-            ll = copy_lit_long(dst.add(cur_d), lits.add(cur_l), escp, gi);
+            let e = *escp.add(*gi) as usize;
+            *gi += 1;
+            ll = (MAX_LEN + 1) + e;
+            copy_tail32(cur_dp.add(32), cur_lp.add(32), e + 1);
         }
-        let nd = cur_d + ll;
-        *l = cur_l + ll;
+        let m_dp = cur_dp.add(ll);
+        *litp = cur_lp.add(ll);
         if o != 0 {
             *last = o;
         }
+        let nd = m_dp.addr() - dst_base.addr();
         let mut ml = ml_in;
         if FLAT {
             let r = (*last).max(ml.min(MAX_LEN)).min(nd);
-            let dp = dst.add(nd);
-            let sp = dst.add(nd - r);
-            copy32(dp, sp);
+            let sp = m_dp.sub(r);
+            copy32(m_dp, sp);
             if ml > MAX_LEN {
-                ml = copy_match_long_flat(dp, sp, escp, gi);
+                let e = *escp.add(*gi) as usize;
+                *gi += 1;
+                ml = (MAX_LEN + 1) + e;
+                copy_tail32(m_dp.add(32), sp.add(32), e + 1);
             }
         } else {
             let r = (*last).min(nd);
-            if ml <= MAX_LEN && r >= ml {
-                copy32(dst.add(nd), dst.add(nd - r));
+            if ml <= MAX_LEN {
+                if r >= ml {
+                    copy32(m_dp, m_dp.sub(r));
+                } else {
+                    copy_overlap_small(m_dp, r);
+                }
             } else {
-                ml = copy_match_slow(dst.add(nd), r, ml, escp, gi, err);
+                let e = *escp.add(*gi) as usize;
+                *gi += 1;
+                ml = (MAX_LEN + 1) + e;
+                if r < MAX_LEN {
+                    *err = 1;
+                    copy_overlap_bytes(m_dp, r, ml);
+                } else {
+                    copy_tail32(m_dp, m_dp.sub(r), ml);
+                }
             }
         }
-        *d = nd + ml;
+        *dp = m_dp.add(ml);
     }
 }
 
@@ -409,11 +388,10 @@ unsafe fn exec_loop<const DELTA: bool, const FLAT: bool>(
     st: &mut [usize; 4],
 ) {
     const ONES: u64 = 0x0101_0101_0101_0101;
-    let (mut d, mut l, mut last) = (st[0], st[1], st[2]);
-    let (mut gi, mut rw, mut err) = (0usize, 0u64, st[3]);
-    // SAFETY: memory rule 3 guarantees tok is readable 7 bytes past last op, and ll/offc 8 bytes
-    // past the values consumed before each batch.
+    // SAFETY: st[0] and st[1] are in bounds of dst and lits; memory rule 3 covers batch loads.
     unsafe {
+        let (mut dp, mut litp, mut last) = (dst.add(st[0]), lits.add(st[1]), st[2]);
+        let (mut gi, mut rw, mut err) = (0usize, 0u64, st[3]);
         while left >= 8 {
             let mut tw = tokp.cast::<u64>().read_unaligned();
             tokp = tokp.add(8);
@@ -422,11 +400,10 @@ unsafe fn exec_loop<const DELTA: bool, const FLAT: bool>(
             for _ in 0..4 {
                 step_op::<DELTA, FLAT, true>(
                     dst,
-                    lits,
                     rawp,
                     escp,
-                    &mut d,
-                    &mut l,
+                    &mut dp,
+                    &mut litp,
                     &mut last,
                     &mut gi,
                     &mut pos,
@@ -438,11 +415,10 @@ unsafe fn exec_loop<const DELTA: bool, const FLAT: bool>(
                 );
                 step_op::<DELTA, FLAT, false>(
                     dst,
-                    lits,
                     rawp,
                     escp,
-                    &mut d,
-                    &mut l,
+                    &mut dp,
+                    &mut litp,
                     &mut last,
                     &mut gi,
                     &mut pos,
@@ -465,11 +441,10 @@ unsafe fn exec_loop<const DELTA: bool, const FLAT: bool>(
             while left > 0 {
                 step_op::<DELTA, FLAT, true>(
                     dst,
-                    lits,
                     rawp,
                     escp,
-                    &mut d,
-                    &mut l,
+                    &mut dp,
+                    &mut litp,
                     &mut last,
                     &mut gi,
                     &mut pos,
@@ -485,11 +460,11 @@ unsafe fn exec_loop<const DELTA: bool, const FLAT: bool>(
                 left -= 1;
             }
         }
+        st[0] = dp.addr() - dst.addr();
+        st[1] = litp.addr() - lits.addr();
+        st[2] = last;
+        st[3] = err;
     }
-    st[0] = d;
-    st[1] = l;
-    st[2] = last;
-    st[3] = err;
 }
 
 /// Runs the first `n` operations of a chunk (non-flat, plain literals).
