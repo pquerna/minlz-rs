@@ -199,6 +199,148 @@ fn vert_unpack_d<const D: usize>(out: &mut [u8], src: &[u8], lut: &[u8], ln: usi
     }
 }
 
+/// Precomputed gather/multiply-shift tables for SIMD128 `nat_unpack` (depths 2..=7).
+/// For each depth `d`, 16 codes occupy `2*d <= 14` bytes loaded in one `v128_load`.
+/// `idx[0]`/`idx[1]` gather the 16-bit pair `[b, b+1]` for codes `0..8` and `8..16`;
+/// `mul[0]`/`mul[1]` hold `1u16 << (8 - (k*d & 7))` per lane so `i16x8_mul` aligns every code's
+/// LSB to bit 8 (never overflowing bit 15 since `r + d <= 14`) for a single byte-extract shuffle.
+struct NatTabs {
+    idx: [[[u8; 16]; 2]; 8],
+    mul: [[[u8; 16]; 2]; 8],
+}
+
+#[repr(C, align(16))]
+struct NatTabsAligned(NatTabs);
+
+const fn nat_unpack_tabs() -> NatTabs {
+    let mut idx = [[[0u8; 16]; 2]; 8];
+    let mut mul = [[[0u8; 16]; 2]; 8];
+    let mut d = 2usize;
+    while d <= 7 {
+        let mut half = 0usize;
+        while half < 2 {
+            let mut k = 0usize;
+            while k < 8 {
+                let bit = (half * 8 + k) * d;
+                let b = bit >> 3;
+                let r = bit & 7;
+                idx[d][half][2 * k] = b as u8;
+                idx[d][half][2 * k + 1] = (b + 1) as u8;
+                let m = 1u16 << (8 - r);
+                mul[d][half][2 * k] = m as u8;
+                mul[d][half][2 * k + 1] = (m >> 8) as u8;
+                k += 1;
+            }
+            half += 1;
+        }
+        d += 1;
+    }
+    NatTabs { idx, mul }
+}
+
+static NAT_TABS: NatTabsAligned = NatTabsAligned(nat_unpack_tabs());
+
+/// SIMD128 natural-layout unpacker: unpacks 16 `d`-bit codes per iteration via one `v128_load`,
+/// two `i8x16_swizzle` gathers, two `i16x8_mul` per-lane bit alignments, one byte-extract
+/// shuffle, and the zeroing `i8x16_swizzle` LUT cascade.
+fn nat_unpack_wasm(out: &mut [u8], src: &[u8], d: u8, lut: &[u8]) {
+    if !(2..=7).contains(&d) {
+        return super::generic_exec::Generic::nat_unpack(out, src, d, lut);
+    }
+    let du = usize::from(d);
+    let rows = if du <= 4 { 1 } else { 1usize << (du - 4) };
+    let mut tabs = [i8x16_splat(0); 8];
+    // SAFETY: lut holds 2^d bytes inside R2S_LEN (which pads 64 bytes past rank 255).
+    unsafe {
+        for (c, t) in tabs[..rows].iter_mut().enumerate() {
+            *t = ld16(lut.as_ptr().add(16 * c));
+        }
+    }
+    // SAFETY: NAT_TABS has 8 entries, du is in 2..=7.
+    let (idx0, idx1, mul0, mul1) = unsafe {
+        (
+            ld16(NAT_TABS.0.idx[du][0].as_ptr()),
+            ld16(NAT_TABS.0.idx[du][1].as_ptr()),
+            ld16(NAT_TABS.0.mul[du][0].as_ptr()),
+            ld16(NAT_TABS.0.mul[du][1].as_ptr()),
+        )
+    };
+    let mask = u8x16_splat(((1u32 << du) - 1) as u8);
+    let s16 = u8x16_splat(16);
+    let (op, sp) = (out.as_mut_ptr(), src.as_ptr());
+    let (mut oo, mut so) = (0usize, 0usize);
+    let step = 2 * du;
+    // SAFETY: oo + 16 <= out.len() and so + 16 <= src.len() covers ld16 and st16.
+    unsafe {
+        while oo + 16 <= out.len() && so + 16 <= src.len() {
+            let raw = ld16(sp.add(so));
+            let lo16 = i16x8_mul(i8x16_swizzle(raw, idx0), mul0);
+            let hi16 = i16x8_mul(i8x16_swizzle(raw, idx1), mul1);
+            let packed = i8x16_shuffle::<
+                1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31,
+            >(lo16, hi16);
+            let code = v128_and(packed, mask);
+            let mut sym = i8x16_swizzle(tabs[0], code);
+            if rows > 1 {
+                let mut c = code;
+                for t in &tabs[1..rows] {
+                    c = i8x16_sub(c, s16);
+                    sym = v128_or(sym, i8x16_swizzle(*t, c));
+                }
+            }
+            st16(op.add(oo), sym);
+            oo += 16;
+            so += step;
+        }
+    }
+    if oo < out.len() {
+        super::generic_exec::Generic::nat_unpack(&mut out[oo..], &src[so..], d, lut);
+    }
+}
+
+/// Packs 8 `d`-bit codes sitting in the low `d` bits of each byte of `x` into the low `8*d`
+/// bits of the returned `u64` via a 3-stage SWAR pyramid (valid for `2 <= d <= 7`).
+#[inline(always)]
+fn pack8_swar(x: u64, d: usize) -> u64 {
+    let p1 = (x & 0x00ff_00ff_00ff_00ff) | (((x >> 8) & 0x00ff_00ff_00ff_00ff) << d);
+    let p2 = (p1 & 0x0000_ffff_0000_ffff) | (((p1 >> 16) & 0x0000_ffff_0000_ffff) << (2 * d));
+    (p2 & 0x0000_0000_ffff_ffff) | ((p2 >> 32) << (4 * d))
+}
+
+/// SIMD128 + SWAR natural-layout packer for `2 <= d <= 7`: subtracts `base` and masks 16 codes
+/// per iteration in SIMD, then packs each 8-code half with `pack8_swar`.
+fn nat_pack_wasm(dst: &mut [u8], ranks: &[u8], d: u8, base: u8) {
+    let n = ranks.len();
+    let du = usize::from(d);
+    let bias = u8x16_splat(base);
+    let mask = u8x16_splat(((1u32 << du) - 1) as u8);
+    let (dp, rp) = (dst.as_mut_ptr(), ranks.as_ptr());
+    let (mut i, mut o) = (0usize, 0usize);
+    // SAFETY: i + 16 <= n covers ld16; o + du + 8 <= dst.len() covers both 8-byte stores
+    // (the second store overwrites the 8-du padding bytes of the first).
+    unsafe {
+        while i + 16 <= n && o + du + 8 <= dst.len() {
+            let v = v128_and(u8x16_sub(ld16(rp.add(i)), bias), mask);
+            let w0 = pack8_swar(i64x2_extract_lane::<0>(v) as u64, du);
+            let w1 = pack8_swar(i64x2_extract_lane::<1>(v) as u64, du);
+            dp.add(o).cast::<u64>().write_unaligned(w0.to_le());
+            dp.add(o + du).cast::<u64>().write_unaligned(w1.to_le());
+            i += 16;
+            o += 2 * du;
+        }
+        if i + 8 <= n && o + 8 <= dst.len() {
+            let v = v128_and(u8x16_sub(v128_load64_zero(rp.add(i).cast()), bias), mask);
+            let w0 = pack8_swar(i64x2_extract_lane::<0>(v) as u64, du);
+            dp.add(o).cast::<u64>().write_unaligned(w0.to_le());
+            i += 8;
+            o += du;
+        }
+    }
+    if i < n {
+        nat_pack(&mut dst[o..], &ranks[i..], d, base);
+    }
+}
+
 /// The `t` (1..=15) low bitmap bits at `bm`, read exactly.
 #[inline(always)]
 fn tail_bits(bm: &[u8], t: usize) -> u16 {
@@ -295,7 +437,7 @@ impl Kernels for Merge {
     }
 
     fn nat_unpack(out: &mut [u8], src: &[u8], d: u8, lut: &[u8]) {
-        super::generic_exec::Generic::nat_unpack(out, src, d, lut)
+        nat_unpack_wasm(out, src, d, lut)
     }
 }
 
@@ -337,7 +479,7 @@ pub(super) fn pack(dst: &mut [u8], ranks: &[u8], d: u8, base: u8) {
     if n128 > 0 {
         vert_pack(dst, &ranks[..n128], d, base, 16);
     }
-    nat_pack(&mut dst[n128 * du / 8..], &ranks[n128..], d, base);
+    nat_pack_wasm(&mut dst[n128 * du / 8..], &ranks[n128..], d, base);
 }
 
 fn vert_pack(dst: &mut [u8], ranks: &[u8], d: u8, base: u8, ln: usize) {
