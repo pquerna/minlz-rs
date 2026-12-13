@@ -27,6 +27,8 @@ mod exec_avx2;
 mod exec_avx512;
 #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
 mod exec_neon;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+mod exec_wasm;
 
 pub(crate) use decode::{decode_simd, decode_simd_hash};
 #[cfg(fuzzing)]
@@ -126,6 +128,8 @@ pub(crate) struct Layout {
     pub(crate) class: [u8; 256],
     /// The in-class code length of each value.
     pub(crate) inlen: [u8; 256],
+    /// Maximum allowed class code length `MAX_CODE_LEN - max(inlen[v] for v in class c)`.
+    pub(crate) lim: [u8; 24],
     /// The number of classes.
     pub(crate) n: usize,
 }
@@ -207,6 +211,7 @@ const fn new_layout(k: usize, lo: usize, hi: usize) -> Layout {
     let mut l = Layout {
         class: [0xff; 256],
         inlen: [0; 256],
+        lim: [0; 24],
         n: 0,
     };
     let (mut cnt, mut idx) = ([0usize; 24], [0usize; 24]);
@@ -220,6 +225,7 @@ const fn new_layout(k: usize, lo: usize, hi: usize) -> Layout {
         }
         v += 1;
     }
+    let mut max_in = [0u8; 24];
     v = lo;
     while v <= hi {
         let c = l.class[v] as usize;
@@ -228,10 +234,106 @@ const fn new_layout(k: usize, lo: usize, hi: usize) -> Layout {
         if idx[c] >= (1 << (k + 1)) - cnt[c] {
             l.inlen[v] += 1;
         }
+        if l.inlen[v] > max_in[c] {
+            max_in[c] = l.inlen[v];
+        }
         idx[c] += 1;
         v += 1;
     }
+    let mut c = 0;
+    while c < l.n {
+        l.lim[c] = crate::pivco::MAX_CODE_LEN as u8 - max_in[c];
+        c += 1;
+    }
     l
+}
+
+/// Fast hash over `(mode, raw)` (valid serialized tables are 5..=128 bytes).
+/// Callers mask with `(SLOTS - 1)` for their power-of-two cache size.
+#[inline(always)]
+pub(crate) fn hash_table_key(mode: usize, raw: &[u8]) -> usize {
+    let n = raw.len();
+    let p = raw.as_ptr();
+    let mut h = (mode as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    // SAFETY: valid table lengths are 5..=128 bytes, so n >= 4 always holds.
+    unsafe {
+        if n >= 8 {
+            h ^= p.cast::<u64>().read_unaligned();
+            h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            h ^= p.add(n - 8).cast::<u64>().read_unaligned();
+            h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+            if n > 16 {
+                h ^= p.add(n >> 1).cast::<u64>().read_unaligned();
+                h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            }
+        } else if n >= 4 {
+            let a = u64::from(p.cast::<u32>().read_unaligned());
+            let b = u64::from(p.add(n - 4).cast::<u32>().read_unaligned());
+            h ^= a | (b << 32);
+            h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        }
+    }
+    ((h ^ (h >> 32)) >> 24) as usize
+}
+
+/// Fast equality check for serialized table headers (`4..=128` bytes), avoiding `memcmp` calls
+/// on the hot cache-hit path. The tiny `n <= 16` path (all `CLASS_LENS` and `DELTA_LENS` headers)
+/// stays inline; longer `CODE_LENS` headers (`17..=128` bytes) call out-of-line SIMD128 compare
+/// so callers stay compact in L1i.
+#[inline(always)]
+pub(crate) fn raw_table_eq(a: &[u8; 128], b: &[u8]) -> bool {
+    let n = b.len();
+    debug_assert!((4..=128).contains(&n));
+    let (ap, bp) = (a.as_ptr(), b.as_ptr());
+    // SAFETY: `4 <= n <= 128 == a.len()` and `b.len() == n`.
+    unsafe {
+        if n <= 16 {
+            if n >= 8 {
+                ap.cast::<u64>().read_unaligned() == bp.cast::<u64>().read_unaligned()
+                    && ap.add(n - 8).cast::<u64>().read_unaligned()
+                        == bp.add(n - 8).cast::<u64>().read_unaligned()
+            } else {
+                ap.cast::<u32>().read_unaligned() == bp.cast::<u32>().read_unaligned()
+                    && ap.add(n - 4).cast::<u32>().read_unaligned()
+                        == bp.add(n - 4).cast::<u32>().read_unaligned()
+            }
+        } else {
+            raw_table_eq_long(ap, bp, n)
+        }
+    }
+}
+
+#[inline(never)]
+unsafe fn raw_table_eq_long(ap: *const u8, bp: *const u8, n: usize) -> bool {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        use core::arch::wasm32::{i8x16_bitmask, i8x16_eq, v128_load};
+        // SAFETY: caller guarantees `16 < n <= 128` and both `ap` and `bp` are valid for `n` bytes.
+        unsafe {
+            let mut i = 0;
+            while i + 16 <= n {
+                let x = v128_load(ap.add(i).cast());
+                let y = v128_load(bp.add(i).cast());
+                if i8x16_bitmask(i8x16_eq(x, y)) != 0xFFFF {
+                    return false;
+                }
+                i += 16;
+            }
+            if i < n {
+                let x = v128_load(ap.add(n - 16).cast());
+                let y = v128_load(bp.add(n - 16).cast());
+                if i8x16_bitmask(i8x16_eq(x, y)) != 0xFFFF {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
+    {
+        // SAFETY: caller guarantees both pointers are valid for `n` bytes.
+        unsafe { core::slice::from_raw_parts(ap, n) == core::slice::from_raw_parts(bp, n) }
+    }
 }
 
 /// Reads the reverse varint that ends at the end of `b`.

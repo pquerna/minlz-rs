@@ -31,6 +31,8 @@ mod generic_pack;
 mod layout;
 #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
 mod neon;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+pub(super) mod wasm;
 
 #[cfg(test)]
 mod tests;
@@ -170,8 +172,24 @@ pub const ARENA_SLACK: usize = 128;
 /// The scratch size passed to [`Tier::histogram`].
 pub const HIST_SCRATCH: usize = 4 * 16384 + 64;
 
+/// Runs the SIMD128 arm where the module exists, else the portable one. The unused arm is
+/// dropped before name resolution, so a non-wasm build never sees `wasm::`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+macro_rules! wasm_arm {
+    ($wasm:expr, $generic:expr) => {
+        $wasm
+    };
+}
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
+macro_rules! wasm_arm {
+    ($wasm:expr, $generic:expr) => {
+        $generic
+    };
+}
+
 /// Loads a little-endian value from `b[i..]`.
 #[inline(always)]
+#[allow(dead_code, reason = "used by x86/aarch64/tests")]
 pub(super) fn load16(b: &[u8], i: usize) -> u16 {
     u16::from_le_bytes(b[i..i + 2].try_into().unwrap())
 }
@@ -184,6 +202,7 @@ pub(super) fn load64(b: &[u8], i: usize) -> u64 {
 
 /// Stores `v` little-endian to `b[i..]`.
 #[inline(always)]
+#[allow(dead_code, reason = "used by non-wasm targets")]
 pub(super) fn store64(b: &mut [u8], i: usize, v: u64) {
     b[i..i + 8].copy_from_slice(&v.to_le_bytes());
 }
@@ -203,6 +222,8 @@ pub enum Tier {
     Avx512,
     /// arm64 NEON.
     Neon,
+    /// wasm32 SIMD128 (`-C target-feature=+simd128`).
+    Wasm,
 }
 
 impl fmt::Display for Tier {
@@ -212,6 +233,7 @@ impl fmt::Display for Tier {
             Tier::Avx2 => "avx2",
             Tier::Avx512 => "avx512",
             Tier::Neon => "neon",
+            Tier::Wasm => "wasm",
         })
     }
 }
@@ -219,6 +241,9 @@ impl fmt::Display for Tier {
 impl Tier {
     /// Returns the fastest tier usable on this CPU.
     pub fn best() -> Tier {
+        if cpu::forced(cpu::FORCE_PIVCO_GENERIC) {
+            return Tier::Generic;
+        }
         if cpu::has(cpu::PIVCO_AVX512) {
             return Tier::Avx512;
         }
@@ -227,6 +252,9 @@ impl Tier {
         }
         if cpu::has(cpu::NEON) {
             return Tier::Neon;
+        }
+        if cpu::has(cpu::PIVCO_WASM) {
+            return Tier::Wasm;
         }
         Tier::Generic
     }
@@ -243,6 +271,9 @@ impl Tier {
         }
         if cpu::has(cpu::NEON) {
             ts.push(Tier::Neon);
+        }
+        if cpu::has(cpu::PIVCO_WASM) {
+            ts.push(Tier::Wasm);
         }
         ts.push(Tier::Generic);
         ts
@@ -290,6 +321,10 @@ impl Tier {
             Tier::Neon if cpu::has(cpu::NEON) => unsafe {
                 neon::part_full_neon(ranks, right, bm, thr)
             },
+            Tier::Wasm => wasm_arm!(
+                wasm::part_full(ranks, right, bm, thr),
+                generic::part_full_generic(ranks, right, bm, thr)
+            ),
             _ => generic::part_full_generic(ranks, right, bm, thr),
         }
     }
@@ -313,6 +348,10 @@ impl Tier {
             Tier::Neon if cpu::has(cpu::NEON) => unsafe {
                 neon::part_right_neon(ranks, right, bm, thr)
             },
+            Tier::Wasm => wasm_arm!(
+                wasm::part_right(ranks, right, bm, thr),
+                generic::part_right_generic(ranks, right, bm, thr)
+            ),
             _ => generic::part_right_generic(ranks, right, bm, thr),
         }
     }
@@ -334,6 +373,10 @@ impl Tier {
             #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
             // SAFETY: the guard checked the CPU features.
             Tier::Neon if cpu::has(cpu::NEON) => unsafe { neon::part_none_neon(ranks, bm, thr) },
+            Tier::Wasm => wasm_arm!(
+                wasm::part_none(ranks, bm, thr),
+                generic::part_none_generic(ranks, bm, thr)
+            ),
             _ => generic::part_none_generic(ranks, bm, thr),
         }
     }
@@ -356,6 +399,10 @@ impl Tier {
             #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
             // SAFETY: the guard checked the CPU features.
             Tier::Neon if cpu::has(cpu::NEON) => unsafe { neon::pack_neon(dst, ranks, d, base) },
+            Tier::Wasm => wasm_arm!(
+                wasm::pack(dst, ranks, d, base),
+                generic_pack::pack_generic(dst, ranks, d, base)
+            ),
             _ => generic_pack::pack_generic(dst, ranks, d, base),
         }
     }
@@ -376,8 +423,30 @@ impl Tier {
             #[cfg(all(target_arch = "aarch64", target_endian = "little", not(miri)))]
             // SAFETY: the guard checked the CPU features.
             Tier::Neon if cpu::has(cpu::NEON) => unsafe { neon::exec_neon(p) },
+            Tier::Wasm => {
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+                {
+                    wasm::exec(p)
+                }
+                #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
+                {
+                    generic_exec::exec_generic(p)
+                }
+            }
             _ => generic_exec::exec_generic(p),
         }
+    }
+
+    /// Like [`Tier::exec`], for programs produced by [`Planner`](super::decode) whose op
+    /// geometry and slice bounds are already validated.
+    ///
+    /// # Safety
+    ///
+    /// Every op in `p.ops` must be well-formed and in range of `p.input`, `p.arena` (leaving
+    /// [`ARENA_SLACK`]), `p.dst`, and `p.r2s.unwrap()`.
+    #[inline]
+    pub(super) unsafe fn exec_planned(self, p: &mut Program<'_>) -> Result<(), usize> {
+        self.exec(p)
     }
 
     /// Adds the byte counts of `src` to `h`. `scratch` must hold [`HIST_SCRATCH`] bytes if
@@ -402,7 +471,7 @@ impl Tier {
     pub fn hist_uses_scratch(self) -> bool {
         match self {
             Tier::Avx512 => cpu::has(cpu::PIVCO_AVX512 | cpu::PIVCO_HIST_AVX512),
-            Tier::Avx2 | Tier::Neon | Tier::Generic => false,
+            Tier::Avx2 | Tier::Neon | Tier::Wasm | Tier::Generic => false,
         }
     }
 }

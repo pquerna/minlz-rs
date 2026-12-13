@@ -32,8 +32,46 @@ pub const PIVCO_AVX2: u32 = 8;
 pub const PIVCO_AVX512: u32 = 16;
 /// The pivco AVX-512 GFNI/BITALG histogram (Go kernel `hasHistAVX512`).
 pub const PIVCO_HIST_AVX512: u32 = 32;
+/// The SIMD128 exec loops and stats on wasm32 (`-C target-feature=+simd128`).
+pub const WASM_SIMD: u32 = 64;
+/// The SIMD128 pivco kernels on wasm32.
+pub const PIVCO_WASM: u32 = 128;
 
 static DISABLED: AtomicU32 = AtomicU32::new(0);
+
+/// [`force`] this bit to run the SIMD block operation loops and stats with the portable code.
+pub const FORCE_EXEC_GO: u32 = 1;
+/// [`force`] this bit to run the pivco kernels with the portable code.
+pub const FORCE_PIVCO_GENERIC: u32 = 2;
+
+#[cfg(feature = "unstable-internals")]
+thread_local! {
+    /// Set by [`force`], for tools that compare the tiers of one build.
+    static FORCED: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+}
+
+/// Forces the tiers of this thread to the portable kernels for the bits in `mask`
+/// ([`FORCE_EXEC_GO`], [`FORCE_PIVCO_GENERIC`]), or back to the best tier the CPU has for 0.
+/// It is for `unstable-internals` tools that measure one build's tiers against each other, so
+/// it is not covered by semver.
+#[cfg(feature = "unstable-internals")]
+pub fn force(mask: u32) {
+    FORCED.with(|c| c.set(mask));
+}
+
+/// Reports whether [`force`] turned the portable code on for `bit` on this thread.
+#[inline]
+pub(crate) fn forced(bit: u32) -> bool {
+    #[cfg(feature = "unstable-internals")]
+    {
+        FORCED.try_with(|c| c.get() & bit != 0).unwrap_or(false)
+    }
+    #[cfg(not(feature = "unstable-internals"))]
+    {
+        let _ = bit;
+        false
+    }
+}
 
 /// Turns off the features in `mask` (a union of the constants above) until [`enable_all`].
 #[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
@@ -131,11 +169,18 @@ fn detect() -> u32 {
     NEON
 }
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+fn detect() -> u32 {
+    // A wasm module that uses SIMD128 declares the feature, so the host runs both tiers.
+    WASM_SIMD | PIVCO_WASM
+}
+
 #[cfg(any(
     miri,
     not(any(
         target_arch = "x86_64",
-        all(target_arch = "aarch64", target_endian = "little")
+        all(target_arch = "aarch64", target_endian = "little"),
+        all(target_arch = "wasm32", target_feature = "simd128")
     ))
 ))]
 fn detect() -> u32 {

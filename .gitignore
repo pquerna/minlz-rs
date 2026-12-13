@@ -8,3 +8,7 @@ Cargo.lock
 /crates/minlz/fuzz/coverage/
 /crates/minlz/fuzz/target/
 /_helpers/cross_codec/target/
+/_helpers/ephyra/target/
+/_helpers/ephyra/wasm-oracle/target/
+/_helpers/ephyra/.ephyra/
+/bench/wasm/target/

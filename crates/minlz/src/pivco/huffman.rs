@@ -16,12 +16,42 @@
 //! (`src/huffman_table.c`) with `PIVCO_EFFORT_PLAIN`. Every tie rule below is load-bearing
 //! for upstream's lengths.
 
+use core::mem::MaybeUninit;
+
 use super::MAX_CODE_LEN;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Leaf {
     pub(super) freq: u64,
     pub(super) sym: u8,
+}
+
+/// Zeroes 256 bytes at `p` without calling C++ `wasm_memory_fill` on wasm32+simd128.
+///
+/// # Safety
+/// `p` must be valid for writes of 256 bytes.
+#[inline(always)]
+unsafe fn zero_256_ptr(p: *mut u8) {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        use core::arch::wasm32::{i8x16_splat, v128_store};
+        let z = i8x16_splat(0);
+        // SAFETY: caller guarantees `p` is valid for writes of 256 bytes.
+        unsafe {
+            let mut off = 0usize;
+            while off < 256 {
+                v128_store(p.add(off).cast(), z);
+                off += 16;
+            }
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128", not(miri))))]
+    {
+        // SAFETY: caller guarantees `p` is valid for writes of 256 bytes.
+        unsafe {
+            core::ptr::write_bytes(p, 0, 256);
+        }
+    }
 }
 
 /// Sets `lens` to the Huffman code lengths of `hist`, the counts of symbols 0 to
@@ -32,13 +62,113 @@ pub(super) struct Leaf {
 /// array when the unlimited Huffman tree is deeper than 63, where these are still a
 /// complete code.
 pub fn build_lengths(hist: &[u64], lens: &mut [u8; 256]) -> bool {
-    *lens = [0; 256];
-    let mut leaves = [Leaf::default(); 256];
-    let mut used = [0u8; 256]; // used symbols, ascending
+    assert!(hist.len() <= 256, "pivco: histogram length exceeds 256");
+    // SAFETY: `lens` is a valid 256-byte buffer.
+    unsafe {
+        zero_256_ptr(lens.as_mut_ptr());
+    }
+    let mut leaves: [MaybeUninit<u32>; 256] = [MaybeUninit::uninit(); 256];
+    let mut used: [MaybeUninit<u8>; 256] = [MaybeUninit::uninit(); 256];
     let mut n = 0usize;
     let mut bits = 0u64;
     for (s, &f) in hist.iter().enumerate() {
         // Branch-free append: the slot is overwritten unless f != 0.
+        let idx = usize::from(n as u8);
+        leaves[idx].write(((f as u32) << 8) | (s as u32));
+        used[idx].write(s as u8);
+        n += ((f | f.wrapping_neg()) >> 63) as usize;
+        bits |= f;
+    }
+    match n {
+        0 => return false,
+        1 => {
+            // SAFETY: n == 1 so used[0] was written above.
+            lens[usize::from(unsafe { used[0].assume_init() })] = 1;
+            return true;
+        }
+        _ => {}
+    }
+    // Every real MinLZ block has max frequency <= 65535 < 2^23, so packed u32 leaves
+    // `(freq << 8) | sym` and u32 node sums (<= 256 * (2^23 - 1) < 2^31) cannot overflow.
+    if bits >= (1u64 << 23) {
+        return build_lengths_u64(hist, lens);
+    }
+    // SAFETY: leaves[..n] and used[..n] were written above, and n <= 256.
+    let (l, used_s) = unsafe {
+        (
+            core::slice::from_raw_parts_mut(leaves.as_mut_ptr().cast::<u32>(), n),
+            core::slice::from_raw_parts(used.as_ptr().cast::<u8>(), n),
+        )
+    };
+    sort_leaves_u32(l, bits as u32);
+
+    // Two-queue Huffman: leaves 0..n-1 in (freq, sym) order, internal nodes appended in
+    // creation order. A leaf wins ties, reproducing a heap ordered by (freq, node index).
+    let mut nfreq: [MaybeUninit<u32>; 511] = [MaybeUninit::uninit(); 511];
+    let mut parent: [MaybeUninit<u16>; 511] = [MaybeUninit::uninit(); 511];
+    for (f, &x) in nfreq[..n].iter_mut().zip(l.iter()) {
+        f.write(x >> 8);
+    }
+    let (mut li, mut ih, mut ni) = (0usize, n, n);
+    // SAFETY: li < n and ih < ni <= 2*n - 1 <= 511; every slot read was initialized.
+    unsafe {
+        for _ in 0..n - 1 {
+            let a = if li < n
+                && (ih == ni
+                    || nfreq.get_unchecked(li).assume_init()
+                        <= nfreq.get_unchecked(ih).assume_init())
+            {
+                li += 1;
+                li - 1
+            } else {
+                ih += 1;
+                ih - 1
+            };
+            let b = if li < n
+                && (ih == ni
+                    || nfreq.get_unchecked(li).assume_init()
+                        <= nfreq.get_unchecked(ih).assume_init())
+            {
+                li += 1;
+                li - 1
+            } else {
+                ih += 1;
+                ih - 1
+            };
+            let sum = nfreq.get_unchecked(a).assume_init() + nfreq.get_unchecked(b).assume_init();
+            nfreq.get_unchecked_mut(ni).write(sum);
+            parent.get_unchecked_mut(a).write(ni as u16);
+            parent.get_unchecked_mut(b).write(ni as u16);
+            ni += 1;
+        }
+        let mut depth: [MaybeUninit<u8>; 511] = [MaybeUninit::uninit(); 511];
+        depth.get_unchecked_mut(ni - 1).write(0);
+        for i in (0..ni - 1).rev() {
+            let p = usize::from(parent.get_unchecked(i).assume_init());
+            let d = depth.get_unchecked(p).assume_init() + 1;
+            depth.get_unchecked_mut(i).write(d);
+        }
+        let mut max_len = 0u8;
+        for (i, &x) in l.iter().enumerate() {
+            let d = depth.get_unchecked(i).assume_init();
+            lens[(x & 0xff) as usize] = d;
+            max_len = max_len.max(d);
+        }
+        if usize::from(max_len) > MAX_CODE_LEN {
+            limit_lengths(lens, used_s);
+        }
+    }
+    true
+}
+
+/// 64-bit fallback for [`build_lengths`] when any frequency is `>= 2^23`.
+#[cold]
+fn build_lengths_u64(hist: &[u64], lens: &mut [u8; 256]) -> bool {
+    let mut leaves = [Leaf::default(); 256];
+    let mut used = [0u8; 256];
+    let mut n = 0usize;
+    let mut bits = 0u64;
+    for (s, &f) in hist.iter().enumerate() {
         leaves[usize::from(n as u8)] = Leaf {
             freq: f,
             sym: s as u8,
@@ -47,19 +177,9 @@ pub fn build_lengths(hist: &[u64], lens: &mut [u8; 256]) -> bool {
         n += ((f | f.wrapping_neg()) >> 63) as usize;
         bits |= f;
     }
-    match n {
-        0 => return false,
-        1 => {
-            lens[usize::from(used[0])] = 1;
-            return true;
-        }
-        _ => {}
-    }
     let l = &mut leaves[..n];
     sort_leaves(l, bits);
 
-    // Two-queue Huffman: leaves 0..n-1 in (freq, sym) order, internal nodes appended in
-    // creation order. A leaf wins ties, reproducing a heap ordered by (freq, node index).
     let mut nfreq = [0u64; 511];
     let mut parent = [0u16; 511];
     for (f, x) in nfreq.iter_mut().zip(l.iter()) {
@@ -81,7 +201,6 @@ pub fn build_lengths(hist: &[u64], lens: &mut [u8; 256]) -> bool {
             ih += 1;
             ih - 1
         };
-        // Wraps like C when the frequencies sum to 2^64 or more; the tree stays complete.
         nfreq[ni] = nfreq[a].wrapping_add(nfreq[b]);
         (parent[a], parent[b]) = (ni as u16, ni as u16);
         ni += 1;
@@ -99,6 +218,141 @@ pub fn build_lengths(hist: &[u64], lens: &mut [u8; 256]) -> bool {
         limit_lengths(lens, &used[..n]);
     }
     true
+}
+
+/// Stably sorts packed `(freq << 8) | sym` leaves (already in ascending `sym` order) by `freq`.
+fn sort_leaves_u32(l: &mut [u32], bits: u32) {
+    let len = l.len();
+    if len <= 40 {
+        for i in 1..len {
+            let cur = l[i];
+            let mut j = i;
+            // Comparing full u32 is identical to stable sort by freq because sym is ascending.
+            while j > 0 && l[j - 1] > cur {
+                l[j] = l[j - 1];
+                j -= 1;
+            }
+            l[j] = cur;
+        }
+        return;
+    }
+    let npass = (32 - bits.leading_zeros() as usize).div_ceil(8);
+    let mut cnt_u: [MaybeUninit<[u8; 256]>; 3] = [const { MaybeUninit::uninit() }; 3];
+    // SAFETY: `npass <= 3` because caller ensures `bits < 1 << 23`; each plane in `0..npass`
+    // is zeroed via `zero_256_ptr` before converting to `&mut [[u8; 256]]`.
+    let cnt = unsafe {
+        for plane in &mut cnt_u[..npass] {
+            zero_256_ptr(plane.as_mut_ptr().cast::<u8>());
+        }
+        core::slice::from_raw_parts_mut(cnt_u.as_mut_ptr().cast::<[u8; 256]>(), npass)
+    };
+    match npass {
+        1 => {
+            let c0 = &mut cnt[0];
+            for &x in l.iter() {
+                let b = &mut c0[((x >> 8) & 0xff) as usize];
+                *b = b.wrapping_add(1);
+            }
+        }
+        2 => {
+            let (c0, rest) = cnt.split_at_mut(1);
+            let (c0, c1) = (&mut c0[0], &mut rest[0]);
+            for &x in l.iter() {
+                let b0 = &mut c0[((x >> 8) & 0xff) as usize];
+                *b0 = b0.wrapping_add(1);
+                let b1 = &mut c1[((x >> 16) & 0xff) as usize];
+                *b1 = b1.wrapping_add(1);
+            }
+        }
+        _ => {
+            let (c0, rest) = cnt.split_at_mut(1);
+            let (c1, rest) = rest.split_at_mut(1);
+            let (c0, c1, c2) = (&mut c0[0], &mut c1[0], &mut rest[0]);
+            for &x in l.iter() {
+                let b0 = &mut c0[((x >> 8) & 0xff) as usize];
+                *b0 = b0.wrapping_add(1);
+                let b1 = &mut c1[((x >> 16) & 0xff) as usize];
+                *b1 = b1.wrapping_add(1);
+                let b2 = &mut c2[(x >> 24) as usize];
+                *b2 = b2.wrapping_add(1);
+            }
+        }
+    }
+    let mut tmp: [MaybeUninit<u32>; 256] = [MaybeUninit::uninit(); 256];
+    let mut pos_u: [MaybeUninit<u16>; 256] = [MaybeUninit::uninit(); 256];
+    let mut in_tmp = false;
+    for (p, cp) in cnt.iter().enumerate() {
+        let (mut sum, mut dom, mut dom_count) = (0u16, 0u8, 0u8);
+        for (k, &c) in cp.iter().enumerate() {
+            pos_u[k].write(sum);
+            sum += u16::from(c);
+            if c > dom_count {
+                (dom, dom_count) = (k as u8, c);
+            }
+        }
+        // All elements share the same byte in this plane: skip the identity scatter.
+        if usize::from(dom_count) == len || sum == 0 {
+            continue;
+        }
+        // SAFETY: all 256 entries of `pos_u` were just initialized above.
+        let pos = unsafe { &mut *pos_u.as_mut_ptr().cast::<[u16; 256]>() };
+        let sh = 8 * p + 8;
+        if !in_tmp {
+            scatter_u32(l, &mut tmp[..len], pos, sh, dom, dom_count, len);
+        } else {
+            // SAFETY: tmp[..len] was fully initialized by the preceding scatter into tmp.
+            let src = unsafe { core::slice::from_raw_parts(tmp.as_ptr().cast::<u32>(), len) };
+            // SAFETY: l has the same layout as [MaybeUninit<u32>].
+            let dst = unsafe {
+                core::slice::from_raw_parts_mut(l.as_mut_ptr().cast::<MaybeUninit<u32>>(), len)
+            };
+            scatter_u32(src, dst, pos, sh, dom, dom_count, len);
+        }
+        in_tmp = !in_tmp;
+    }
+    if in_tmp {
+        // SAFETY: tmp[..len] was just initialized by the last scatter.
+        let src = unsafe { core::slice::from_raw_parts(tmp.as_ptr().cast::<u32>(), len) };
+        l.copy_from_slice(src);
+    }
+}
+
+#[inline(always)]
+fn scatter_u32(
+    src: &[u32],
+    dst: &mut [MaybeUninit<u32>],
+    pos: &mut [u16; 256],
+    sh: usize,
+    dom: u8,
+    dom_count: u8,
+    len: usize,
+) {
+    debug_assert_eq!(src.len(), len);
+    debug_assert_eq!(dst.len(), len);
+    // SAFETY: caller verified `sum == len` (no bin wrapped to 0) and `pos` is the exclusive
+    // prefix sum of bin counts for `src`, so every written cursor is strictly `< len == dst.len()`.
+    unsafe {
+        if usize::from(dom_count) >= len / 2 {
+            let mut d = pos[usize::from(dom)];
+            for &x in src {
+                let k = (x >> sh) as u8;
+                if k == dom {
+                    dst.get_unchecked_mut(usize::from(d)).write(x);
+                    d += 1;
+                } else {
+                    let pk = &mut pos[usize::from(k)];
+                    dst.get_unchecked_mut(usize::from(*pk)).write(x);
+                    *pk += 1;
+                }
+            }
+        } else {
+            for &x in src {
+                let pk = &mut pos[usize::from((x >> sh) as u8)];
+                dst.get_unchecked_mut(usize::from(*pk)).write(x);
+                *pk += 1;
+            }
+        }
+    }
 }
 
 /// Sorts `l` stably by freq. `bits` is the OR of all frequencies.

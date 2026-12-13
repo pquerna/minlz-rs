@@ -223,3 +223,11 @@ fn fuzz_lengths_seeded() {
         fuzz_lengths(&data);
     }
 }
+
+#[test]
+#[should_panic(expected = "histogram length exceeds 256")]
+fn build_lengths_oversized_hist_panics() {
+    let h = [1u64; 257];
+    let mut lens = [0u8; 256];
+    let _ = build_lengths(&h, &mut lens);
+}
