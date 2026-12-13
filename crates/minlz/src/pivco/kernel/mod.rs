@@ -435,6 +435,25 @@ impl Tier {
         }
     }
 
+    /// Like [`Tier::exec`], for programs produced by [`Planner`](super::decode) whose op
+    /// geometry and slice bounds are already validated.
+    ///
+    /// # Safety
+    ///
+    /// Every op in `p.ops` must be well-formed and in range of `p.input`, `p.arena` (leaving
+    /// [`ARENA_SLACK`]), `p.dst`, and `p.r2s.unwrap()`.
+    #[inline]
+    pub(super) unsafe fn exec_planned(self, p: &mut Program<'_>) -> Result<(), usize> {
+        match self {
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+            Tier::Wasm => {
+                // SAFETY: caller's (see # Safety).
+                unsafe { wasm::exec_planned(p) }
+            }
+            _ => self.exec(p),
+        }
+    }
+
     /// Adds the byte counts of `src` to `h`. `scratch` must hold [`HIST_SCRATCH`] bytes if
     /// [`Tier::hist_uses_scratch`], else it may be empty. A shorter `scratch` runs the
     /// generic histogram, as the features may be re-enabled after the caller checked.

@@ -123,7 +123,9 @@ impl Decoder {
         };
         #[cfg(any(test, fuzzing))]
         RAN.set(Some(self.tier));
-        self.tier.exec(&mut p).map_err(|_| ERR_MERGE)
+        // SAFETY: Planner just built p.ops from a validated Table and verified every input slice,
+        // padding bit, kr <= k, and layout split against src, dst, arena, and t.r2s.
+        unsafe { self.tier.exec_planned(&mut p) }.map_err(|_| ERR_MERGE)
     }
 }
 

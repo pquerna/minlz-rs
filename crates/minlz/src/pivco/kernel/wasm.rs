@@ -25,7 +25,9 @@ use core::arch::wasm32::*;
 
 use super::generic_exec::{Kernels, exec_with};
 use super::generic_pack::nat_pack;
-use super::{Program, vert_split};
+use super::{
+    FLAG_DST, OP_CC, OP_COPY, OP_CV, OP_NAT, OP_V128, OP_V512, OP_VV, Program, vert_split,
+};
 
 /// `shuf0[m]`: R lanes index R, L lanes hold 0xFF minus their L index, bytes 8..15 popcount.
 /// `shuf1[m]`: the same for lanes 8..15 relative to the low byte's popcount, low half zero.
@@ -176,11 +178,15 @@ fn vert_unpack_d<const D: usize>(out: &mut [u8], src: &[u8], lut: &[u8], ln: usi
                 } else if r0 + (D as u32) == 8 {
                     u8x16_shr(cols[b0], r0)
                 } else if r0 + (D as u32) < 8 {
-                    v128_and(u8x16_shr(cols[b0], r0), mask)
+                    // u16x8_shr leaks upper byte bits into bits >= 8-r0 > D, which `mask` clears,
+                    // avoiding u8x16_shr's extra byte-shift mask on x86-64 V8.
+                    v128_and(u16x8_shr(cols[b0], r0), mask)
                 } else {
-                    let lo = u8x16_shr(cols[b0], r0);
-                    let hi = u8x16_shl(cols[b0 + 1], 8 - r0);
-                    v128_and(v128_or(lo, hi), mask)
+                    let lo_mask = ((1u32 << (8 - r0)) - 1) as u8;
+                    let hi_mask = (((1u32 << D) - 1) as u8) & !lo_mask;
+                    let lo = v128_and(u16x8_shr(cols[b0], r0), u8x16_splat(lo_mask));
+                    let hi = v128_and(i16x8_shl(cols[b0 + 1], 8 - r0), u8x16_splat(hi_mask));
+                    v128_or(lo, hi)
                 };
                 // wasm i8x16_swizzle yields 0 whenever the unsigned lane index is >= 16, so
                 // subtracting 16 per row partitions codes in 0..128 with zero branches or masks.
@@ -517,7 +523,13 @@ fn vert_pack_d<const D: usize>(dst: &mut [u8], ranks: &[u8], base: u8, ln: usize
                         let v = if sh == 0 {
                             c
                         } else if sh > 0 {
-                            u8x16_shl(c, sh as u32)
+                            // `c` is already masked to D low bits, so when sh + D <= 8, i16x8_shl
+                            // cannot overflow into the next byte and needs no byte-shift mask.
+                            if (sh as usize) + D <= 8 {
+                                i16x8_shl(c, sh as u32)
+                            } else {
+                                u8x16_shl(c, sh as u32)
+                            }
                         } else {
                             u8x16_shr(c, (-sh) as u32)
                         };
@@ -540,6 +552,89 @@ fn vert_pack_d<const D: usize>(dst: &mut [u8], ranks: &[u8], base: u8, ln: usize
 /// malformed op fails closed here too.
 pub(super) fn exec(p: &mut Program<'_>) -> Result<(), usize> {
     exec_with::<Merge>(p)
+}
+
+/// Fast executor for programs already validated by `Planner`: skips per-op bounds/geometry
+/// re-checks while still verifying bitmap popcount against `op.kr`.
+///
+/// # Safety
+/// Every op in `p.ops` must be well-formed and in range of `p.input`, `p.arena` (with
+/// `ARENA_SLACK`), `p.dst`, and `p.r2s.unwrap()`.
+pub(super) unsafe fn exec_planned(p: &mut Program<'_>) -> Result<(), usize> {
+    let src = p.input;
+    let r2s = p.r2s.unwrap();
+    let arena_ptr = p.arena.as_mut_ptr();
+    let dst_ptr = p.dst.as_mut_ptr();
+    // SAFETY: caller guarantees every op's offsets and lengths are valid.
+    unsafe {
+        for (i, op) in p.ops.iter().enumerate() {
+            let ku = op.k as usize;
+            let out = op.out as usize;
+            let to_dst = op.flags & FLAG_DST != 0;
+            let o_ptr = if to_dst {
+                dst_ptr.add(out)
+            } else {
+                arena_ptr.add(out)
+            };
+            match op.kind {
+                OP_VV => {
+                    let b0 = op.bm as usize;
+                    let bm = src.get_unchecked(b0..b0 + ku.div_ceil(8));
+                    let nr = Merge::merge_vv(
+                        o_ptr,
+                        ku,
+                        bm,
+                        arena_ptr.add(op.l as usize),
+                        arena_ptr.add(op.r as usize),
+                    );
+                    if nr != op.kr as usize {
+                        return Err(i);
+                    }
+                }
+                OP_CV => {
+                    let b0 = op.bm as usize;
+                    let bm = src.get_unchecked(b0..b0 + ku.div_ceil(8));
+                    let nr = Merge::merge_cv(o_ptr, ku, bm, arena_ptr.add(op.r as usize), op.p);
+                    if nr != op.kr as usize {
+                        return Err(i);
+                    }
+                }
+                OP_CC => {
+                    let b0 = op.bm as usize;
+                    let bm = src.get_unchecked(b0..b0 + ku.div_ceil(8));
+                    let o_slice = core::slice::from_raw_parts_mut(o_ptr, ku);
+                    Merge::merge_cc(o_slice, bm, op.p, op.q);
+                }
+                OP_V512 | OP_V128 => {
+                    let du = usize::from(op.d);
+                    let b0 = op.bm as usize;
+                    let region = src.get_unchecked(b0..b0 + (ku * du) / 8);
+                    let p0 = usize::from(op.p);
+                    let lut = r2s.get_unchecked(p0..p0 + (1usize << du));
+                    let o_slice = core::slice::from_raw_parts_mut(o_ptr, ku);
+                    if op.kind == OP_V512 {
+                        vert_unpack::<64>(o_slice, region, op.d, lut);
+                    } else {
+                        vert_unpack::<16>(o_slice, region, op.d, lut);
+                    }
+                }
+                OP_NAT => {
+                    let du = usize::from(op.d);
+                    let b0 = op.bm as usize;
+                    let region = src.get_unchecked(b0..b0 + (ku * du).div_ceil(8));
+                    let p0 = usize::from(op.p);
+                    let lut = r2s.get_unchecked(p0..p0 + (1usize << du));
+                    let o_slice = core::slice::from_raw_parts_mut(o_ptr, ku);
+                    nat_unpack_wasm(o_slice, region, op.d, lut);
+                }
+                OP_COPY => {
+                    core::ptr::copy_nonoverlapping(src.as_ptr().add(op.bm as usize), o_ptr, ku);
+                }
+                _ => return Err(i),
+            }
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------

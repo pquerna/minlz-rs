@@ -1175,19 +1175,33 @@ fn lit_bits(h: &[u64; 256], n: usize, table_bits: usize) -> usize {
 /// `simdEntropyBits`). log2 is within -1.88 and +0.5 of 256*log2, so n*log2(n) - sum(f*log2(f)) in
 /// 1/256 bits, as lit_bits computes it, is at most 2.38n above 256 times the entropy.
 fn entropy_bits(h: &[u64], n: usize) -> usize {
-    let mut e = (n * log2(n as u64)) as isize - (5 * n).div_ceil(2) as isize;
+    let mut e = (n * log2_u32(n as u32)) as isize - (5 * n).div_ceil(2) as isize;
     for &f in h {
         if f > 1 {
-            e -= (f as usize * log2(f)) as isize;
+            let l = if f <= u32::MAX as u64 {
+                log2_u32(f as u32)
+            } else {
+                log2(f)
+            };
+            e -= (f as usize * l) as isize;
         }
     }
     (e.max(0) >> 8) as usize
 }
 
 /// Returns log2(x) for x > 0 in 1/256 units, from the 9 top bits of x (Go's `simdLog2`).
+#[inline(always)]
 fn log2(x: u64) -> usize {
     let b = 63 - x.leading_zeros() as usize;
     (b << 8) + LOG2_FRAC[((x << (63 - b)) >> 55 & 0xff) as usize] as usize
+}
+
+/// 32-bit specialization of [`log2`], bit-identical for `1 <= x <= u32::MAX`.
+#[inline(always)]
+fn log2_u32(x: u32) -> usize {
+    let lz = x.leading_zeros();
+    let b = (31 - lz) as usize;
+    (b << 8) + LOG2_FRAC[(((x << lz) >> 23) & 0xff) as usize] as usize
 }
 
 impl Coder {
@@ -1385,12 +1399,12 @@ impl Table {
     /// cost returns the size in bits of histogram h[..syms] coded with t, and false if a value
     /// has no code.
     pub(super) fn cost(&self, h: &[u64; 256], syms: usize) -> (usize, bool) {
-        let (mut n, mut ok) = (0u64, true);
-        for (&f, &l) in h[..syms].iter().zip(&self.lens) {
+        let (mut n, mut bad) = (0u64, 0u64);
+        for (&f, &l) in h[..syms].iter().zip(&self.lens[..syms]) {
             n += f * l as u64;
-            ok = ok && (f == 0 || l != 0);
+            bad |= f & ((l == 0) as u64).wrapping_neg();
         }
-        (n as usize, ok)
+        (n as usize, bad == 0)
     }
 
     /// Sets t to the Huffman code of h, as code lengths of stream k. h must not be empty.
@@ -1428,8 +1442,11 @@ impl Table {
             limited_lens(&w[..n], &lim[..n], &mut cl[..n]);
             self.lens = [0; 256];
             for (v, &c) in lay.class[..syms].iter().enumerate() {
-                if c != 0xff && cl[c as usize] != 0 {
-                    self.lens[v] = cl[c as usize] + lay.inlen[v];
+                if c != 0xff {
+                    let clc = cl[c as usize];
+                    if clc != 0 {
+                        self.lens[v] = clc + lay.inlen[v];
+                    }
                 }
             }
         }
@@ -1438,11 +1455,14 @@ impl Table {
     }
 
     fn set_nibbles(&mut self, l: &[u8]) {
-        self.n = l.len().div_ceil(2);
-        self.b[..self.n].fill(0);
-        for (i, &v) in l.iter().enumerate() {
-            self.b[i / 2] |= v << (4 * (i & 1));
+        let pairs = l.len() >> 1;
+        for i in 0..pairs {
+            self.b[i] = l[2 * i] | (l[2 * i + 1] << 4);
         }
+        if l.len() & 1 != 0 {
+            self.b[pairs] = l[l.len() - 1];
+        }
+        self.n = pairs + (l.len() & 1);
     }
 }
 
@@ -1454,16 +1474,22 @@ fn tok_class_lens(h: &[u64; 256], cl: &mut [u8; 24], lens: &mut [u8; 256]) -> us
     let grp = &LAYOUTS[TOK];
     let mut w = [0u64; GROUPS];
     let mut fw = [[0u64; 4]; 2];
-    for v in 0..136 {
-        w[grp.class[v >> 2] as usize] += h[v];
-        fw[v >> 7][v & 3] += h[v];
+    for ml in 0..34 {
+        let base = ml << 2;
+        let (h0, h1, h2, h3) = (h[base], h[base + 1], h[base + 2], h[base + 3]);
+        w[grp.class[ml] as usize] += h0 + h1 + h2 + h3;
+        let fwi = &mut fw[ml >> 5];
+        fwi[0] += h0;
+        fwi[1] += h1;
+        fwi[2] += h2;
+        fwi[3] += h3;
     }
     // Flag codes for match length codes 0-31 and 32-33.
     let mut f = [[0u8; 4]; 2];
     let mut max_f = [0u8; 2];
     for i in 0..2 {
         limited_lens(&fw[i], &[3; 4], &mut f[i]);
-        max_f[i] = *f[i].iter().max().unwrap();
+        max_f[i] = f[i][0].max(f[i][1]).max(f[i][2]).max(f[i][3]);
     }
     let mut lim = [MAX; GROUPS];
     for ml in 0..34 {
@@ -1474,11 +1500,17 @@ fn tok_class_lens(h: &[u64; 256], cl: &mut [u8; 24], lens: &mut [u8; 256]) -> us
     cl[GROUPS..GROUPS + 4].copy_from_slice(&f[0]);
     cl[GROUPS + 4..GROUPS + 8].copy_from_slice(&f[1]);
     *lens = [0; 256];
-    for v in 0..136 {
-        let ml = v >> 2;
-        let (g, fl) = (cl[grp.class[ml] as usize], f[ml >> 5][v & 3]);
-        if g != 0 && fl != 0 {
-            lens[v] = g + grp.inlen[ml] + fl;
+    for ml in 0..34 {
+        let g = cl[grp.class[ml] as usize];
+        if g != 0 {
+            let base_len = g + grp.inlen[ml];
+            let fi = &f[ml >> 5];
+            let dst = &mut lens[ml << 2..(ml << 2) + 4];
+            for j in 0..4 {
+                if fi[j] != 0 {
+                    dst[j] = base_len + fi[j];
+                }
+            }
         }
     }
     GROUPS + 8
@@ -1492,7 +1524,7 @@ fn limited_lens(w: &[u64], lim: &[u8], l: &mut [u8]) {
     let mut sym = [0u8; 24];
     let mut ws = [0u64; 24];
     let mut ls = [0u8; 24];
-    let (mut n, mut max_lim, mut min_lim) = (0usize, 0u8, u8::MAX);
+    let (mut n, mut max_lim, mut min_lim, mut sum) = (0usize, 0u8, u8::MAX, 0u64);
     for (i, &x) in w.iter().enumerate() {
         if x > 0 {
             sym[n] = i as u8;
@@ -1502,6 +1534,7 @@ fn limited_lens(w: &[u64], lim: &[u8], l: &mut [u8]) {
             n += 1;
             max_lim = max_lim.max(li);
             min_lim = min_lim.min(li);
+            sum = sum.saturating_add(x);
         }
     }
     if n < 2 {
@@ -1556,9 +1589,167 @@ fn limited_lens(w: &[u64], lim: &[u8], l: &mut [u8]) {
         }
         return;
     }
-    // items holds the symbol of each item of a level, or -1 for a package of two items of the
-    // level below. Only slots written up to nc are read (k <= nc at every level), so avoid
-    // zero-initializing 1.3 KB on every call.
+    // At level lev, sum(cur) <= (max_lim - lev + 1) * sum <= 12 * sum, so sum <= u32::MAX / 16
+    // guarantees zero u32 overflow (always true for all <= 8 MiB blocks).
+    if sum <= (u32::MAX / 16) as u64 && min_lim >= 1 {
+        let mut ws32 = [0u32; 24];
+        for i in 0..n {
+            ws32[i] = ws[i] as u32;
+        }
+        limited_lens_pm_u32(n, max_lim, min_lim, &sym, &ws32, &ls, l);
+    } else {
+        limited_lens_pm_u64(n, max_lim, &sym, &ws, &ls, l);
+    }
+}
+
+/// 32-bit package-merge for [`limited_lens`]: uses 32-bit weights, skips `ls[i] < lev` filtering
+/// whenever `lev <= min_lim`, and merges `lev == 1` directly into `l` without storing `items[1]`.
+fn limited_lens_pm_u32(
+    n: usize,
+    max_lim: u8,
+    min_lim: u8,
+    sym: &[u8; 24],
+    ws: &[u32; 24],
+    ls: &[u8; 24],
+    l: &mut [u8],
+) {
+    use core::mem::MaybeUninit;
+    let mut items: [[MaybeUninit<i8>; 48]; pivco::MAX_CODE_LEN + 1] =
+        [const { [MaybeUninit::uninit(); 48] }; pivco::MAX_CODE_LEN + 1];
+    let mut prev: [MaybeUninit<u32>; 48] = [MaybeUninit::uninit(); 48];
+    let mut cur: [MaybeUninit<u32>; 48] = [MaybeUninit::uninit(); 48];
+    let mut np = 0usize;
+
+    // Levels max_lim down to 2: build items[lev] and packages prev[..np] for lev - 1.
+    for lev in (2..=max_lim).rev() {
+        let it = &mut items[lev as usize];
+        let mut nc = 0usize;
+        if np == 0 {
+            for i in 0..n {
+                if ls[i] >= lev {
+                    // SAFETY: nc < n <= 24 < 48.
+                    unsafe {
+                        it.get_unchecked_mut(nc).write(sym[i] as i8);
+                        cur.get_unchecked_mut(nc).write(ws[i]);
+                    }
+                    nc += 1;
+                }
+            }
+        } else if lev <= min_lim {
+            let (mut i, mut j) = (0usize, 0usize);
+            // SAFETY: nc <= i + j < n + np < 2*n <= 48, and prev[..np] was initialized.
+            unsafe {
+                while i < n && j < np {
+                    let wi = *ws.get_unchecked(i);
+                    let pj = prev.get_unchecked(j).assume_init();
+                    if wi <= pj {
+                        it.get_unchecked_mut(nc).write(*sym.get_unchecked(i) as i8);
+                        cur.get_unchecked_mut(nc).write(wi);
+                        i += 1;
+                    } else {
+                        it.get_unchecked_mut(nc).write(-1);
+                        cur.get_unchecked_mut(nc).write(pj);
+                        j += 1;
+                    }
+                    nc += 1;
+                }
+                while i < n {
+                    it.get_unchecked_mut(nc).write(*sym.get_unchecked(i) as i8);
+                    cur.get_unchecked_mut(nc).write(*ws.get_unchecked(i));
+                    i += 1;
+                    nc += 1;
+                }
+                while j < np {
+                    it.get_unchecked_mut(nc).write(-1);
+                    cur.get_unchecked_mut(nc)
+                        .write(prev.get_unchecked(j).assume_init());
+                    j += 1;
+                    nc += 1;
+                }
+            }
+        } else {
+            let (mut i, mut j) = (0usize, 0usize);
+            // SAFETY: nc < n + np < 2*n <= 48, and prev[..np] was initialized.
+            unsafe {
+                loop {
+                    while i < n && *ls.get_unchecked(i) < lev {
+                        i += 1;
+                    }
+                    if i < n && (j == np || *ws.get_unchecked(i) <= prev.get_unchecked(j).assume_init())
+                    {
+                        it.get_unchecked_mut(nc).write(*sym.get_unchecked(i) as i8);
+                        cur.get_unchecked_mut(nc).write(*ws.get_unchecked(i));
+                        nc += 1;
+                        i += 1;
+                    } else if j < np {
+                        it.get_unchecked_mut(nc).write(-1);
+                        cur.get_unchecked_mut(nc)
+                            .write(prev.get_unchecked(j).assume_init());
+                        nc += 1;
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        np = nc >> 1;
+        // SAFETY: 2*p + 1 < nc, so cur[2*p] and cur[2*p + 1] were just written.
+        unsafe {
+            for p in 0..np {
+                let s = cur.get_unchecked(2 * p).assume_init()
+                    + cur.get_unchecked(2 * p + 1).assume_init();
+                prev.get_unchecked_mut(p).write(s);
+            }
+        }
+    }
+
+    // Level 1: min_lim >= 1 so every symbol is eligible; merge the first 2*n - 2 items directly
+    // into `l` and count packages `p` for level 2, avoiding storing `items[1]` and `cur`.
+    let (mut i, mut j, mut p) = (0usize, 0usize, 0usize);
+    let mut rem = 2 * n - 2;
+    // SAFETY: prev[..np] was written at level 2 (or np == 0 if max_lim == 1); sym[i] < l.len().
+    unsafe {
+        while rem > 0 {
+            if i < n && (j == np || *ws.get_unchecked(i) <= prev.get_unchecked(j).assume_init()) {
+                l[*sym.get_unchecked(i) as usize] += 1;
+                i += 1;
+            } else {
+                p += 1;
+                j += 1;
+            }
+            rem -= 1;
+        }
+    }
+    let (mut lev, mut k) = (2usize, 2 * p);
+    while k > 0 {
+        let mut p = 0;
+        // SAFETY: k <= nc of level `lev` for a valid complete code.
+        unsafe {
+            for slot in items.get_unchecked(lev).get_unchecked(..k) {
+                let x = slot.assume_init();
+                if x < 0 {
+                    p += 1;
+                } else {
+                    l[x as usize] += 1;
+                }
+            }
+        }
+        k = 2 * p;
+        lev += 1;
+    }
+}
+
+/// 64-bit fallback package-merge for [`limited_lens`] when weights exceed `u32::MAX / 16`.
+#[cold]
+fn limited_lens_pm_u64(
+    n: usize,
+    max_lim: u8,
+    sym: &[u8; 24],
+    ws: &[u64; 24],
+    ls: &[u8; 24],
+    l: &mut [u8],
+) {
     use core::mem::MaybeUninit;
     let mut items: [[MaybeUninit<i8>; 48]; pivco::MAX_CODE_LEN + 1] =
         [const { [MaybeUninit::uninit(); 48] }; pivco::MAX_CODE_LEN + 1];
