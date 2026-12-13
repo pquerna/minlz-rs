@@ -23,7 +23,8 @@ use std::cell::Cell;
 use super::parse_ultra;
 use super::{
     BLOCK_TYPE, CLASS_LENS, CODE_BYTES, CODE_LENS, CURRENT, DELTA, DELTA_LENS, ESC, LAYOUTS, LITS,
-    LL, MAX_CHUNKS, MAX_LEN, MAX_LIT_BLOCKS, MIN_SAVING, OFFC, TOK,
+    LL, MAX_CHUNKS, MAX_LEN, MAX_LIT_BLOCKS, MIN_SAVING, OFFC, TABLE_CACHE_SLOTS, TOK,
+    hash_table_key,
 };
 use crate::block::format::{put_uvarint, put_uvarint_at};
 use crate::block::load_store::{load8, load64};
@@ -127,7 +128,10 @@ impl Default for Table {
 /// What put codes with.
 pub(super) struct Coder {
     pv: pivco::Encoder,
-    cur: [Box<Table>; LITS + 1],
+    /// Per-stream direct-mapped cache `(LITS + 1) * TABLE_CACHE_SLOTS` of built tables.
+    cache: Box<[Table]>,
+    /// Active cache index into `cache` for each stream.
+    cur: [usize; LITS + 1],
     have: [bool; LITS + 1],
     tmp: [Box<Table>; 2],
     pub(super) hist: Box<[u64; 256]>,
@@ -179,7 +183,8 @@ impl Scratch {
             split: LitSplit::default(),
             c: Coder {
                 pv: pivco::Encoder::default(),
-                cur: core::array::from_fn(|_| Box::new(Table::default())),
+                cache: vec![Table::default(); (LITS + 1) * TABLE_CACHE_SLOTS].into_boxed_slice(),
+                cur: core::array::from_fn(|k| k * TABLE_CACHE_SLOTS),
                 have: [false; LITS + 1],
                 tmp: core::array::from_fn(|_| Box::new(Table::default())),
                 hist: zeroed(),
@@ -1281,7 +1286,15 @@ impl Coder {
         // As MIN_CODED, for block_bits. The escapes of a chunk can be more than a pivco block holds.
         if v.len() > block_bits / 7 && v.len() <= pivco::MAX_BLOCK_SIZE {
             self.histogram(v, syms);
-            if self.have[k] && take(&self.cur[k], &self.hist, syms, block_bits, &mut best_bits) {
+            if self.have[k]
+                && take(
+                    &self.cache[self.cur[k]],
+                    &self.hist,
+                    syms,
+                    block_bits,
+                    &mut best_bits,
+                )
+            {
                 best = Some(Pick::Cur);
             }
             if fast_code == 0 || best.is_none() {
@@ -1318,26 +1331,35 @@ impl Coder {
         let room = out.room();
         if let Some(pick) = best {
             let (mut mode, mut n) = (CURRENT, 0);
-            let mut reuse_cur = false;
-            if let Pick::Tmp(i) = pick {
-                (mode, n) = (self.tmp[i].mode, self.tmp[i].n);
-                // Tables are only built when used. Reuse the previous block's built table for
-                // stream k if its lengths match (tmp[i] is shared across streams so its own
-                // table usually belongs to a different stream).
-                if self.cur[k].t.valid() && *self.cur[k].t.lens() == self.tmp[i].lens {
-                    reuse_cur = true;
-                } else {
-                    self.tmp[i]
-                        .t
-                        .set_lengths(&self.tmp[i].lens)
-                        .expect("invalid table");
+            let slot_idx = match pick {
+                Pick::Cur => self.cur[k],
+                Pick::Tmp(i) => {
+                    let tmp = &self.tmp[i];
+                    (mode, n) = (tmp.mode, tmp.n);
+                    let raw = &tmp.b[..n];
+                    let mut idx = k * TABLE_CACHE_SLOTS + hash_table_key(mode, raw);
+                    let hit = |c: &Table| {
+                        c.t.valid() && c.mode == mode && c.n == n && c.b[..n] == *raw
+                    };
+                    if !hit(&self.cache[idx]) {
+                        // Never evict the currently active stream table on a hash collision,
+                        // in case `size + n >= limit` falls back to STORED below.
+                        if self.have[k] && idx == self.cur[k] {
+                            idx ^= 1;
+                        }
+                        let c = &mut self.cache[idx];
+                        if !hit(c) {
+                            c.t.set_lengths(&tmp.lens).expect("invalid table");
+                            c.lens = tmp.lens;
+                            c.mode = mode;
+                            c.n = n;
+                            c.b[..n].copy_from_slice(raw);
+                        }
+                    }
+                    idx
                 }
-            }
-            let pt = match pick {
-                Pick::Cur => &self.cur[k].t,
-                Pick::Tmp(_) if reuse_cur => &self.cur[k].t,
-                Pick::Tmp(i) => &self.tmp[i].t,
             };
+            let pt = &self.cache[slot_idx].t;
             // Only tokens and literal blocks store their number of values (SPEC_SIMD.md 2.2).
             let hdr = if k == TOK || k == LITS { 2 } else { 0 };
             if let Some(size) = pt.block_size(&self.hist[..syms]).map(|b| hdr + b)
@@ -1353,15 +1375,9 @@ impl Coder {
                 self.pv.encode_checked(&mut o[hdr..], v, pt, syms);
                 put_uvarint(recs, (size << 3 | mode) as u64);
                 out.n += size;
-                if let Pick::Tmp(i) = pick {
-                    recs.extend_from_slice(&self.tmp[i].b[..n]);
-                    if reuse_cur {
-                        self.cur[k].mode = mode;
-                        self.cur[k].n = n;
-                        self.cur[k].b[..n].copy_from_slice(&self.tmp[i].b[..n]);
-                    } else {
-                        core::mem::swap(&mut self.cur[k], &mut self.tmp[i]);
-                    }
+                if let Pick::Tmp(_) = pick {
+                    recs.extend_from_slice(&self.cache[slot_idx].b[..n]);
+                    self.cur[k] = slot_idx;
                     self.have[k] = true;
                 }
                 return;

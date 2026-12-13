@@ -248,6 +248,37 @@ const fn new_layout(k: usize, lo: usize, hi: usize) -> Layout {
     l
 }
 
+/// Per-stream direct-mapped table cache slots (power of two). Shared by decoder and encoder
+/// caches so recurring tables across blocks hit with zero `Table::build_inner` work.
+pub(crate) const TABLE_CACHE_SLOTS: usize = 64;
+
+/// Fast hash over `(mode, raw)` into `0..TABLE_CACHE_SLOTS` (valid serialized tables are 5..=128 B).
+#[inline(always)]
+pub(crate) fn hash_table_key(mode: usize, raw: &[u8]) -> usize {
+    let n = raw.len();
+    let p = raw.as_ptr();
+    let mut h = (mode as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    // SAFETY: valid table lengths are 5..=128 bytes, so n >= 4 always holds.
+    unsafe {
+        if n >= 8 {
+            h ^= p.cast::<u64>().read_unaligned();
+            h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            h ^= p.add(n - 8).cast::<u64>().read_unaligned();
+            h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+            if n > 16 {
+                h ^= p.add(n >> 1).cast::<u64>().read_unaligned();
+                h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            }
+        } else if n >= 4 {
+            let a = u64::from(p.cast::<u32>().read_unaligned());
+            let b = u64::from(p.add(n - 4).cast::<u32>().read_unaligned());
+            h ^= a | (b << 32);
+            h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        }
+    }
+    ((h ^ (h >> 32)) >> 24) as usize & (TABLE_CACHE_SLOTS - 1)
+}
+
 /// Reads the reverse varint that ends at the end of `b`.
 /// Returns the value and its size, or None if it is invalid.
 #[inline]

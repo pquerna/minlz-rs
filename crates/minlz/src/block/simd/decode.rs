@@ -20,19 +20,15 @@ use core::cell::Cell;
 use super::exec::{Tier, exec_exact, load64};
 use super::{
     CLASS_LENS, CODE_BYTES, CODE_LENS, CURRENT, DELTA, DELTA_LENS, ESC, LAYOUTS, LITS, LL,
-    MAX_CHUNK, MAX_CHUNKS, MAX_LEN, MAX_LIT_BLOCKS, OFF_TAB, OFFC, PAD, SLACK, STORED, TOK,
-    rvarint,
+    MAX_CHUNK, MAX_CHUNKS, MAX_LEN, MAX_LIT_BLOCKS, OFF_TAB, OFFC, PAD, SLACK, STORED,
+    TABLE_CACHE_SLOTS, TOK, hash_table_key, rvarint,
 };
 use crate::Error;
 use crate::block::format::get_uvarint;
 use crate::pivco;
 use crate::xxh3::Hasher;
 
-/// Direct-mapped table cache slots per stream (power of two). Keeping 16 slots per stream
-/// (80 * ~1.7 KB = ~138 KB per thread-local decoder, well inside L2) lets recurring tables
-/// across blocks and shuffled reads hit with zero unpacking, zero build, and zero table copy.
-const CACHE_SLOTS: usize = 16;
-
+#[derive(Clone)]
 struct TableSlot {
     mode: u8,
     raw: [u8; 128],
@@ -49,39 +45,13 @@ impl Default for TableSlot {
     }
 }
 
-/// Fast hash over `(mode, raw)` (valid serialized tables are 5..=128 bytes).
-#[inline(always)]
-fn hash_table_key(mode: usize, raw: &[u8]) -> usize {
-    let n = raw.len();
-    let p = raw.as_ptr();
-    let mut h = (mode as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    // SAFETY: valid table lengths are 5..=128 bytes, so n >= 4 always holds.
-    unsafe {
-        if n >= 8 {
-            h ^= p.cast::<u64>().read_unaligned();
-            h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            h ^= p.add(n - 8).cast::<u64>().read_unaligned();
-            h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
-            if n > 16 {
-                h ^= p.add(n >> 1).cast::<u64>().read_unaligned();
-                h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-            }
-        } else if n >= 4 {
-            let a = u64::from(p.cast::<u32>().read_unaligned());
-            let b = u64::from(p.add(n - 4).cast::<u32>().read_unaligned());
-            h ^= a | (b << 32);
-            h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        }
-    }
-    ((h ^ (h >> 32)) >> 24) as usize & (CACHE_SLOTS - 1)
-}
-
 /// The pivco decoder and the current table of each stream: what reading an entry needs.
 pub(super) struct Tables {
     pv: pivco::Decoder,
-    /// Per-stream direct-mapped cache of decoded tables, heap-allocated once per decoder.
-    cache: Box<[[TableSlot; CACHE_SLOTS]; LITS + 1]>,
-    /// Active cache slot index for each stream.
+    /// Flat per-stream direct-mapped cache `(LITS + 1) * TABLE_CACHE_SLOTS`, allocated directly
+    /// on the heap via `vec!` so it never touches the thread stack.
+    cache: Box<[TableSlot]>,
+    /// Active cache index into `cache` for each stream (`k * TABLE_CACHE_SLOTS + slot`).
     cur: [usize; LITS + 1],
     have: [bool; LITS + 1],
 }
@@ -90,10 +60,8 @@ impl Default for Tables {
     fn default() -> Self {
         Tables {
             pv: pivco::Decoder::default(),
-            cache: Box::new(core::array::from_fn(|_| {
-                core::array::from_fn(|_| TableSlot::default())
-            })),
-            cur: [0; LITS + 1],
+            cache: vec![TableSlot::default(); (LITS + 1) * TABLE_CACHE_SLOTS].into_boxed_slice(),
+            cur: core::array::from_fn(|k| k * TABLE_CACHE_SLOTS),
             have: [false; LITS + 1],
         }
     }
@@ -102,7 +70,7 @@ impl Default for Tables {
 impl Tables {
     #[cfg(test)]
     pub(super) fn current(&self, k: usize) -> &pivco::Table {
-        &self.cache[k][self.cur[k]].tab
+        &self.cache[self.cur[k]].tab
     }
 }
 
@@ -512,7 +480,7 @@ impl Tables {
             }
         }
         self.pv
-            .decode(&mut buf[..n], data, &self.cache[k][self.cur[k]].tab)
+            .decode(&mut buf[..n], data, &self.cache[self.cur[k]].tab)
             .ok()?;
         Some((n, None))
     }
@@ -531,8 +499,8 @@ impl Tables {
         let raw = b.get(..n)?;
         // Fast path: direct-mapped per-stream cache hit skips nibble unpacking, layout expansion,
         // validation, Table::build, and any table copy.
-        let slot_idx = hash_table_key(mode, raw);
-        let slot = &mut self.cache[k][slot_idx];
+        let slot_idx = k * TABLE_CACHE_SLOTS + hash_table_key(mode, raw);
+        let slot = &mut self.cache[slot_idx];
         if slot.mode == mode as u8 && slot.tab.valid() && slot.raw[..n] == *raw {
             self.cur[k] = slot_idx;
             self.have[k] = true;
@@ -628,7 +596,7 @@ impl Tables {
             }
         }
         // set_lengths_simd checks single-symbol length == 1 (and skips s2r outside tests).
-        let slot = &mut self.cache[k][slot_idx];
+        let slot = &mut self.cache[slot_idx];
         if slot.tab.set_lengths_simd(&lens, cfg!(test)).is_err() {
             slot.mode = 0;
             return None;
