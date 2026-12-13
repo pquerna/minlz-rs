@@ -22,6 +22,15 @@ const corpusDir = process.env.MINLZ_WASM_CORPUS || '/tmp/s3-codec';
 
 const CALIB_ITERS = 5_000_000;
 const calibRefPath = path.join(here, 'calib.json');
+// Frozen standalone wasm module containing `mlz_calib(u32) -> u64`. Keeping it in its own
+// WebAssembly.Module prevents code-layout shifts in minlz_wasm_bench.wasm from changing
+// calibration speed across builds.
+const CALIB_WASM_B64 =
+  'AGFzbQEAAAABBgFgAX8BfgMCAQAFAwEAEAcWAgZtZW1vcnkCAAltbHpfY2FsaWIAAAqCAwH/AgMBfgF8BX4CQCAADQBC69isg4jPleItDwsCQAJAAkAgAEEBRw0AQvC989WJz5WaEiEBRJvy1xoAAPA/IQJCACEDDAELIACtIgFCAYMhBCABQv7///8PgyEFQvC989WJz5WaEiEBRJvy1xoAAPA/IQJCACEDQgAhBgNAIAJEON8GAAAA8D+iIAMiAyABQg2GIAGFIgFCB4ggAYUiAUIRhiABhSIBQp26s/uUkv2iJX58Ige6RKxD0tFdcjI8oqBEON8GAAAA8D+iIAMgBiABQoDAjt3ZvYrJvn9+fCAHhSIBQgeIIAGFIgFCEYYgAYVCnbqz+5SS/aIlfiIHfEIBfCIBukSsQ9LRXXIyPKKgIQIgBkKAgAF8IQYgBSADQgJ8IgNSDQALIAcgA3xCf3whASAEUA0BCyACRDjfBgAAAPA/oiABQg2GIAGFIgFCB4ggAYUiAUIRhiABhUKdurP7lJL9oiV+IAN8IgG6RKxD0tFdcjI8oqAhAgsgASACvYUL';
+const calibFn = new WebAssembly.Instance(
+  new WebAssembly.Module(Buffer.from(CALIB_WASM_B64, 'base64')),
+  {},
+).exports.mlz_calib;
 
 const ERR = {
   1: 'encode failed',
@@ -201,14 +210,14 @@ function main() {
     for (let r = 0; r < reps; r++) {
       e.mlz_force(0);
       let ts = performance.now();
-      e.mlz_calib(PAIR_CALIB_HALF);
+      calibFn(PAIR_CALIB_HALF);
       const ca = performance.now() - ts;
       ts = performance.now();
       fn();
       on.push(performance.now() - ts);
       checkError(0, 'paired on');
       ts = performance.now();
-      e.mlz_calib(PAIR_CALIB_HALF);
+      calibFn(PAIR_CALIB_HALF);
       const cb = performance.now() - ts;
       // Use the faster half of the bracket so a one-sided OS preemption during
       // mlz_calib cannot lower calOps and fake a decode_cal/encode_cal speedup.
@@ -233,10 +242,11 @@ function main() {
   const ratioGeomean = (rs) => Math.exp(rs.reduce((a, r) => a + Math.log(r), 0) / rs.length);
 
   function calib() {
+    calibFn(CALIB_ITERS); // warm up TurboFan tier-up before timing
     const ts = [];
     for (let i = 0; i < 5; i++) {
       const s = performance.now();
-      e.mlz_calib(CALIB_ITERS);
+      calibFn(CALIB_ITERS);
       ts.push(performance.now() - s);
     }
     return median(ts);
