@@ -339,6 +339,30 @@ pub(crate) fn encode_block_simd(dst: &mut [u8], src: &[u8], level: i32) -> usize
 pub(super) unsafe fn match_at(src: &[u8], a: usize, b: usize) -> usize {
     debug_assert!(b < a && a <= src.len());
     let mut n = 0;
+    // 16 bytes a step on wasm: `i8x16_bitmask` of the compare gives the first differing lane
+    // directly, where the 8-byte form needs xor then a count of trailing zeros.
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
+    {
+        use core::arch::wasm32::{i8x16_bitmask, i8x16_eq, v128_load};
+        let p = src.as_ptr();
+        while a + n + 16 <= src.len() {
+            // SAFETY: b < a, so both 16-byte loads end inside src.
+            let (x, y) = unsafe {
+                (
+                    v128_load(p.add(a + n).cast()),
+                    v128_load(p.add(b + n).cast()),
+                )
+            };
+            // An equal lane sets its bit mask bit; the first lane that does not is the
+            // mismatch. (i8x16_bitmask reads lane bit 7 only, so the compare must be an
+            // equality, not a xor.)
+            let m = i8x16_bitmask(i8x16_eq(x, y)) as u32;
+            if m != 0xFFFF {
+                return n + m.trailing_ones() as usize;
+            }
+            n += 16;
+        }
+    }
     while a + n + 8 <= src.len() {
         // SAFETY: b < a.
         let diff = unsafe { load64(src, a + n) ^ load64(src, b + n) };
