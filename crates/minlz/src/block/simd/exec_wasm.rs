@@ -115,15 +115,16 @@ pub(crate) fn off_stats(b: &[u8]) -> (usize, usize, bool) {
 }
 
 // ---------------------------------------------------------------------------------------
-// Operation loops.
+// Batched operation loops (8-token NEON-style expansion + paired raw-bit loads).
 
 use super::{MAX_LEN, OFF_TAB};
 
-/// [`OFF_TAB`] packed for the wasm loops: raw-bit mask in the low 32 bits, bit count in bits
-/// 32..40, base offset in bits 40..64. Saves the `(1 << nb) - 1` shift/sub per operation.
+/// [`OFF_TAB`] packed for the batched wasm loops: raw-bit mask in the low 32 bits, bit count in
+/// bits 32..40, base offset in bits 40..64. Entry 0 is all zeros: expanded repeat tokens get
+/// symbol 0, so `nb = 0` and `o = 0` (leaving `last` unchanged when `o == 0`).
 static OFF_TAB_WASM: [u64; 256] = {
     let mut t = [0u64; 256];
-    let mut s = 0;
+    let mut s = 1;
     while s < 256 {
         let v = OFF_TAB[s] as u64;
         let nb = v >> 24;
@@ -132,6 +133,29 @@ static OFF_TAB_WASM: [u64; 256] = {
     }
     t
 };
+
+#[repr(C, align(16))]
+struct PermTab([[u8; 16]; 16]);
+
+/// Swizzle index tables repeating `0..r` across bytes `0..16` and `16..32`, for `1 <= r < 16`.
+const fn perm_tabs() -> ([[u8; 16]; 16], [[u8; 16]; 16]) {
+    let mut p0 = [[0u8; 16]; 16];
+    let mut p1 = [[0u8; 16]; 16];
+    let mut r = 1usize;
+    while r < 16 {
+        let mut i = 0usize;
+        while i < 16 {
+            p0[r][i] = (i % r) as u8;
+            p1[r][i] = ((16 + i) % r) as u8;
+            i += 1;
+        }
+        r += 1;
+    }
+    (p0, p1)
+}
+
+static PERM0: PermTab = PermTab(perm_tabs().0);
+static PERM1: PermTab = PermTab(perm_tabs().1);
 
 /// Copies 32 bytes, both halves loaded before either is stored, as the portable loop's
 /// `load256`/`store256` pair does: overlapping matches need every source byte of a step to be
@@ -143,6 +167,25 @@ unsafe fn copy32(dst: *mut u8, src: *const u8) {
         let (a, b) = (ld16(src), ld16(src.add(16)));
         v128_store(dst.cast(), a);
         v128_store(dst.add(16).cast(), b);
+    }
+}
+
+/// Expands the active bytes (where byte `i` of `f` is 1, else 0) from `*p` into 8 lanes of a `u64`
+/// (with 0 for inactive lanes) and advances `*p` by the count of active lanes.
+///
+/// # Safety
+/// `*p` must be readable for 8 bytes (memory rule 3).
+#[inline(always)]
+unsafe fn expand8(f: u64, p: &mut *const u8) -> u64 {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    let c = f.wrapping_mul(ONES);
+    let idx = c.wrapping_sub(f) | ((f ^ ONES) << 7);
+    // SAFETY: *p has 8 readable bytes; valid indices are 0..=7, inactive lanes are >= 0x80 (zeroed).
+    unsafe {
+        let v = v128_load64_zero((*p).cast());
+        *p = p.add((c >> 56) as usize);
+        let iv = i64x2(idx as i64, 0);
+        i64x2_extract_lane::<0>(i8x16_swizzle(v, iv)) as u64
     }
 }
 
@@ -211,7 +254,8 @@ unsafe fn copy_match_long_flat(
 }
 
 /// Slow path of non-flat match copy: escaped match lengths (`ml > 32`) or overlapping matches
-/// (`r < ml`). Matches `exec_go` byte-for-byte including setting `err = 1` on `ml > 32 && r < 32`.
+/// (`r < ml`). Uses `PERM0`/`PERM1` swizzles for `1 <= r < 16` and two 16-byte steps for
+/// `16 <= r < 32` when `ml <= 32`. Matches `exec_go` byte-for-byte including `err = 1`.
 #[cold]
 #[inline(never)]
 unsafe fn copy_match_slow(
@@ -222,21 +266,37 @@ unsafe fn copy_match_slow(
     gi: &mut usize,
     err: &mut usize,
 ) -> usize {
-    // SAFETY: r <= d keeps src in dst; rules 1 & 3 cover esc and dst writes.
+    // SAFETY: r <= d keeps src in dst; rules 1 & 3 cover esc and dst writes (SLACK >= 64).
     unsafe {
-        if ml > MAX_LEN {
-            ml += *escp.add(*gi) as usize;
-            *gi += 1;
-            if r < MAX_LEN {
-                *err = 1;
+        if ml <= MAX_LEN {
+            if r == 0 {
+                // Degenerate zero-offset overlap (unreachable on valid streams): no-op copy.
+            } else if r < 16 {
+                let v = ld16(dst.sub(r));
+                v128_store(dst.cast(), i8x16_swizzle(v, ld16(PERM0.0[r].as_ptr())));
+                v128_store(
+                    dst.add(16).cast(),
+                    i8x16_swizzle(v, ld16(PERM1.0[r].as_ptr())),
+                );
+            } else {
+                // 16 <= r < ml <= 32: first 16 bytes do not overlap; second 16 read from <= dst+16.
+                let a = ld16(dst.sub(r));
+                v128_store(dst.cast(), a);
+                let b = ld16(dst.sub(r - 16));
+                v128_store(dst.add(16).cast(), b);
             }
+            return ml;
         }
-        let src = dst.sub(r);
-        if r < ml.min(MAX_LEN) {
+        ml += *escp.add(*gi) as usize;
+        *gi += 1;
+        if r < MAX_LEN {
+            *err = 1;
+            let src = dst.sub(r);
             for j in 0..ml {
                 *dst.add(j) = *src.add(j);
             }
         } else {
+            let src = dst.sub(r);
             let mut j = 0;
             while j < ml {
                 copy32(dst.add(j), src.add(j));
@@ -247,7 +307,89 @@ unsafe fn copy_match_slow(
     }
 }
 
-/// Runs `n` operations through raw pointers, specialized on `DELTA` and `FLAT`.
+/// Runs one expanded operation; when `LOAD_RAW` is true, refreshes `*rw` from `rawp` at `pos`
+/// (57+ valid bits, enough for two consecutive offsets since max `nb = 20`).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn step_op<const DELTA: bool, const FLAT: bool, const LOAD_RAW: bool>(
+    dst: *mut u8,
+    lits: *const u8,
+    rawp: *const u8,
+    escp: *const u8,
+    d: &mut usize,
+    l: &mut usize,
+    last: &mut usize,
+    gi: &mut usize,
+    pos: &mut usize,
+    rw: &mut u64,
+    err: &mut usize,
+    ml_in: usize,
+    mut ll: usize,
+    sym: usize,
+) {
+    // SAFETY: caller checked c.readable() and keeps memory rules 1-4.
+    unsafe {
+        if LOAD_RAW {
+            *rw = rawp.add(*pos >> 3).cast::<u64>().read_unaligned() >> (*pos & 7);
+        }
+        let ot = *OFF_TAB_WASM.get_unchecked(sym);
+        let nb = ((ot >> 32) & 0xff) as usize;
+        let o = (ot >> 40) as usize + ((*rw as u32 & ot as u32) as usize);
+        *pos += nb;
+        if LOAD_RAW {
+            *rw >>= nb;
+        }
+
+        let cur_d = *d;
+        let cur_l = *l;
+        let (la, lb) = (ld16(lits.add(cur_l)), ld16(lits.add(cur_l + 16)));
+        if DELTA {
+            let r = if FLAT {
+                (*last).max(MAX_LEN).min(cur_d)
+            } else {
+                (*last).min(cur_d)
+            };
+            if FLAT || r >= MAX_LEN {
+                let rf = dst.add(cur_d - r);
+                v128_store(dst.add(cur_d).cast(), i8x16_add(la, ld16(rf)));
+                v128_store(dst.add(cur_d + 16).cast(), i8x16_add(lb, ld16(rf.add(16))));
+            } else {
+                store_delta_short(dst.add(cur_d), r, la, lb);
+            }
+        } else {
+            v128_store(dst.add(cur_d).cast(), la);
+            v128_store(dst.add(cur_d + 16).cast(), lb);
+        }
+        if ll > MAX_LEN {
+            ll = copy_lit_long(dst.add(cur_d), lits.add(cur_l), escp, gi);
+        }
+        let nd = cur_d + ll;
+        *l = cur_l + ll;
+        if o != 0 {
+            *last = o;
+        }
+        let mut ml = ml_in;
+        if FLAT {
+            let r = (*last).max(ml.min(MAX_LEN)).min(nd);
+            let dp = dst.add(nd);
+            let sp = dst.add(nd - r);
+            copy32(dp, sp);
+            if ml > MAX_LEN {
+                ml = copy_match_long_flat(dp, sp, escp, gi);
+            }
+        } else {
+            let r = (*last).min(nd);
+            if ml <= MAX_LEN && r >= ml {
+                copy32(dst.add(nd), dst.add(nd - r));
+            } else {
+                ml = copy_match_slow(dst.add(nd), r, ml, escp, gi, err);
+            }
+        }
+        *d = nd + ml;
+    }
+}
+
+/// Runs `n` operations in 8-token batches (2-op inner pairs sharing one 64-bit raw load).
 ///
 /// # Safety
 ///
@@ -257,79 +399,97 @@ unsafe fn copy_match_slow(
 unsafe fn exec_loop<const DELTA: bool, const FLAT: bool>(
     dst: *mut u8,
     lits: *const u8,
-    tokp: *const u8,
-    llp: *const u8,
-    offp: *const u8,
+    mut tokp: *const u8,
+    mut llp: *const u8,
+    mut offp: *const u8,
     rawp: *const u8,
     escp: *const u8,
-    n: usize,
+    mut left: usize,
     mut pos: usize,
     st: &mut [usize; 4],
 ) {
+    const ONES: u64 = 0x0101_0101_0101_0101;
     let (mut d, mut l, mut last) = (st[0], st[1], st[2]);
-    let (mut li, mut oi, mut gi) = (0usize, 0usize, 0usize);
-    // SAFETY: the caller checked c.readable() and keeps memory rules 1 and 2.
+    let (mut gi, mut rw, mut err) = (0usize, 0u64, st[3]);
+    // SAFETY: memory rule 3 guarantees tok is readable 7 bytes past last op, and ll/offc 8 bytes
+    // past the values consumed before each batch.
     unsafe {
-        for k in 0..n {
-            let t = *tokp.add(k);
-            let lit = (t as usize >> 1) & 1;
-            let nrep = (t as usize & 1) ^ 1;
-            let mut ll = *llp.add(li) as usize & lit.wrapping_neg();
-            li += lit;
-            let ot = *OFF_TAB_WASM.get_unchecked(*offp.add(oi) as usize);
-            oi += nrep;
-            let nb = ((ot >> 32) & 0xff) as usize;
-            let rw = rawp.add(pos >> 3).cast::<u64>().read_unaligned() >> (pos & 7);
-            let o = (ot >> 40) as usize + ((rw as u32 & ot as u32) as usize);
-            pos += nb & nrep.wrapping_neg();
-
-            let (la, lb) = (ld16(lits.add(l)), ld16(lits.add(l + 16)));
-            if DELTA {
-                let r = if FLAT {
-                    last.max(MAX_LEN).min(d)
-                } else {
-                    last.min(d)
-                };
-                if FLAT || r >= MAX_LEN {
-                    let rf = dst.add(d - r);
-                    v128_store(dst.add(d).cast(), i8x16_add(la, ld16(rf)));
-                    v128_store(dst.add(d + 16).cast(), i8x16_add(lb, ld16(rf.add(16))));
-                } else {
-                    store_delta_short(dst.add(d), r, la, lb);
-                }
-            } else {
-                v128_store(dst.add(d).cast(), la);
-                v128_store(dst.add(d + 16).cast(), lb);
+        while left >= 8 {
+            let mut tw = tokp.cast::<u64>().read_unaligned();
+            tokp = tokp.add(8);
+            let mut lw = expand8((tw >> 1) & ONES, &mut llp);
+            let mut sw = expand8(!tw & ONES, &mut offp);
+            for _ in 0..4 {
+                step_op::<DELTA, FLAT, true>(
+                    dst,
+                    lits,
+                    rawp,
+                    escp,
+                    &mut d,
+                    &mut l,
+                    &mut last,
+                    &mut gi,
+                    &mut pos,
+                    &mut rw,
+                    &mut err,
+                    (tw as u8 >> 2) as usize,
+                    (lw as u8) as usize,
+                    (sw as u8) as usize,
+                );
+                step_op::<DELTA, FLAT, false>(
+                    dst,
+                    lits,
+                    rawp,
+                    escp,
+                    &mut d,
+                    &mut l,
+                    &mut last,
+                    &mut gi,
+                    &mut pos,
+                    &mut rw,
+                    &mut err,
+                    ((tw >> 8) as u8 >> 2) as usize,
+                    ((lw >> 8) as u8) as usize,
+                    ((sw >> 8) as u8) as usize,
+                );
+                tw >>= 16;
+                lw >>= 16;
+                sw >>= 16;
             }
-            if ll > MAX_LEN {
-                ll = copy_lit_long(dst.add(d), lits.add(l), escp, &mut gi);
+            left -= 8;
+        }
+        if left > 0 {
+            let mut tw = tokp.cast::<u64>().read_unaligned();
+            let mut lw = expand8((tw >> 1) & ONES, &mut llp);
+            let mut sw = expand8(!tw & ONES, &mut offp);
+            while left > 0 {
+                step_op::<DELTA, FLAT, true>(
+                    dst,
+                    lits,
+                    rawp,
+                    escp,
+                    &mut d,
+                    &mut l,
+                    &mut last,
+                    &mut gi,
+                    &mut pos,
+                    &mut rw,
+                    &mut err,
+                    (tw as u8 >> 2) as usize,
+                    (lw as u8) as usize,
+                    (sw as u8) as usize,
+                );
+                tw >>= 8;
+                lw >>= 8;
+                sw >>= 8;
+                left -= 1;
             }
-            d += ll;
-            l += ll;
-            if nrep != 0 {
-                last = o;
-            }
-            let mut ml = (t >> 2) as usize;
-            if FLAT {
-                let r = last.max(ml.min(MAX_LEN)).min(d);
-                let dp = dst.add(d);
-                let sp = dst.add(d - r);
-                copy32(dp, sp);
-                if ml > MAX_LEN {
-                    ml = copy_match_long_flat(dp, sp, escp, &mut gi);
-                }
-            } else {
-                let r = last.min(d);
-                if ml <= MAX_LEN && r >= ml {
-                    copy32(dst.add(d), dst.add(d - r));
-                } else {
-                    ml = copy_match_slow(dst.add(d), r, ml, escp, &mut gi, &mut st[3]);
-                }
-            }
-            d += ml;
         }
     }
-    st[..3].copy_from_slice(&[d, l, last]);
+    st[0] = d;
+    st[1] = l;
+    st[2] = last;
+    st[3] = err;
 }
 
 /// Runs the first `n` operations of a chunk (non-flat, plain literals).
