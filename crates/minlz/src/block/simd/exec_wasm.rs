@@ -21,8 +21,8 @@
 //! every byte value.
 //!
 //! The operation loops follow the [memory rules](super::exec) of `exec_vec` / `exec_flat_vec`,
-//! running batches of 8 tokens expanded with `i8x16_swizzle` and copying literals and matches
-//! 32 bytes at a time.
+//! running batches of 8 tokens expanded with `i8x16_swizzle`, sharing one 64-bit raw-bit load
+//! per pair of operations, and copying literals and matches 32 bytes at a time.
 
 use core::arch::wasm32::*;
 
@@ -124,7 +124,7 @@ pub(crate) fn off_stats(b: &[u8]) -> (usize, usize, bool) {
 }
 
 // ---------------------------------------------------------------------------------------
-// Batched operation loops (8-token expansion).
+// Batched operation loops (8-token expansion + paired raw-bit loads).
 
 /// [`OFF_TAB`] packed for the batched wasm loops: raw-bit mask in the low 32 bits, bit count in
 /// bits 32..40, base offset in bits 40..64. Entry 0 is all zeros: expanded repeat tokens get
@@ -350,7 +350,7 @@ unsafe fn step_op<const DELTA: bool, const FLAT: bool>(
     }
 }
 
-/// Runs `n` operations in batches of up to eight tokens.
+/// Runs `n` operations in 8-token batches (2-op inner pairs sharing one 64-bit raw load).
 ///
 /// # Safety
 ///
@@ -373,15 +373,54 @@ unsafe fn exec_loop<const DELTA: bool, const FLAT: bool>(
     // SAFETY: st[0] and st[1] are in bounds of dst and lits; memory rule 3 covers batch loads.
     unsafe {
         let (mut dp, mut litp, mut last, mut err) = (dst.add(st[0]), lits.add(st[1]), st[2], st[3]);
-        while left > 0 {
+        while left >= 8 {
             let mut tw = tokp.cast::<u64>().read_unaligned();
             tokp = tokp.add(8);
             let mut lw = expand8((tw >> 1) & ONES, &mut llp);
             let mut sw = expand8(!tw & ONES, &mut offp);
-            // Keep one operation live at a time, including the final partial batch.
-            let count = left.min(8);
-            left -= count;
-            for _ in 0..count {
+            for _ in 0..4 {
+                let mut rw = rawp.add(pos >> 3).cast::<u64>().read_unaligned() >> (pos & 7);
+                let ot0 = OFF_TAB_WASM[usize::from(sw as u8)];
+                let ot1 = OFF_TAB_WASM[usize::from((sw >> 8) as u8)];
+                let nb0 = ((ot0 >> 32) & 0xff) as usize;
+                let nb1 = ((ot1 >> 32) & 0xff) as usize;
+                let o0 = (ot0 >> 40) as usize + ((rw as u32 & ot0 as u32) as usize);
+                rw >>= nb0;
+                let o1 = (ot1 >> 40) as usize + ((rw as u32 & ot1 as u32) as usize);
+                pos += nb0 + nb1;
+                step_op::<DELTA, FLAT>(
+                    dst,
+                    &mut escp,
+                    &mut dp,
+                    &mut litp,
+                    &mut last,
+                    &mut err,
+                    (tw as u8 >> 2) as usize,
+                    (lw as u8) as usize,
+                    o0,
+                );
+                step_op::<DELTA, FLAT>(
+                    dst,
+                    &mut escp,
+                    &mut dp,
+                    &mut litp,
+                    &mut last,
+                    &mut err,
+                    ((tw >> 8) as u8 >> 2) as usize,
+                    ((lw >> 8) as u8) as usize,
+                    o1,
+                );
+                tw >>= 16;
+                lw >>= 16;
+                sw >>= 16;
+            }
+            left -= 8;
+        }
+        if left > 0 {
+            let mut tw = tokp.cast::<u64>().read_unaligned();
+            let mut lw = expand8((tw >> 1) & ONES, &mut llp);
+            let mut sw = expand8(!tw & ONES, &mut offp);
+            while left > 0 {
                 let rw = rawp.add(pos >> 3).cast::<u64>().read_unaligned() >> (pos & 7);
                 let ot = OFF_TAB_WASM[usize::from(sw as u8)];
                 let nb = ((ot >> 32) & 0xff) as usize;
@@ -401,6 +440,7 @@ unsafe fn exec_loop<const DELTA: bool, const FLAT: bool>(
                 tw >>= 8;
                 lw >>= 8;
                 sw >>= 8;
+                left -= 1;
             }
         }
         st[0] = dp.addr() - dst.addr();

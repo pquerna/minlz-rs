@@ -1110,3 +1110,54 @@ pub(super) fn part_full(ranks: &mut [u8], right: &mut [u8], bm: &mut [u8], thr: 
     }
     n - rem_r.len()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::part_full;
+    use crate::guard::Buffer;
+    use crate::pivco::kernel::generic::part_full_generic;
+
+    /// Verifies `part_full` never reads or writes past exact `n`-byte `ranks`/`right` buffers
+    /// (zero overhang), checking leading and trailing `guard::Buffer` canaries on every drop.
+    #[test]
+    fn part_full_exact_bounds_guarded() {
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next_u8 = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 56) as u8
+        };
+        let sizes =
+            (0..=80usize).chain([95, 96, 97, 127, 128, 129, 255, 256, 257, 4095, 4096, 4097]);
+        for n in sizes {
+            let input: Vec<u8> = (0..n).map(|_| next_u8()).collect();
+            let nb = n.div_ceil(8);
+            for thr in [0u8, 1, 127, 254, 255] {
+                let mut ref_l = input.clone();
+                let mut ref_r = vec![0u8; n];
+                let mut ref_bm = vec![0u8; nb];
+                let want_nr = part_full_generic(&mut ref_l, &mut ref_r, &mut ref_bm, thr);
+
+                for at_end in [false, true] {
+                    let mut rk = Buffer::new(n).unwrap();
+                    let mut rt = Buffer::new(n).unwrap();
+                    let mut bm = Buffer::new(nb).unwrap();
+                    let rk_s = rk.slice(n, at_end);
+                    let rt_s = rt.slice(n, !at_end);
+                    let bm_s = bm.slice(nb, at_end);
+                    rk_s.copy_from_slice(&input);
+                    let nr = part_full(rk_s, rt_s, bm_s, thr);
+                    assert_eq!(nr, want_nr, "n={n} thr={thr}");
+                    assert_eq!(
+                        &rk_s[..n - nr],
+                        &ref_l[..n - want_nr],
+                        "left n={n} thr={thr}"
+                    );
+                    assert_eq!(&rt_s[..nr], &ref_r[..want_nr], "right n={n} thr={thr}");
+                    assert_eq!(bm_s, &ref_bm[..], "bm n={n} thr={thr}");
+                }
+            }
+        }
+    }
+}

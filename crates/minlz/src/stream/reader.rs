@@ -23,48 +23,6 @@
 use std::io::{self, BufRead, Read};
 use std::ops::RangeInclusive;
 
-thread_local! {
-    static DECODE_BUFFER: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
-}
-
-/// Retain one initialized output allocation per thread. Only the SIMD decoder
-/// may claim it: it overwrites every byte before the reader exposes the block.
-#[derive(Default)]
-pub(super) struct DecodeBuffer(Vec<u8>);
-
-impl DecodeBuffer {
-    fn prepare_simd(&mut self, n: usize) {
-        if self.0.capacity() == 0 {
-            self.0 = DECODE_BUFFER
-                .try_with(std::cell::Cell::take)
-                .unwrap_or_default();
-        }
-        self.0.resize(n, 0);
-    }
-}
-
-impl std::ops::Deref for DecodeBuffer {
-    type Target = Vec<u8>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl std::ops::DerefMut for DecodeBuffer {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
-
-impl Drop for DecodeBuffer {
-    fn drop(&mut self) {
-        if !self.0.is_empty() && self.0.capacity() <= super::MAX_BLOCK_SIZE {
-            let _ = DECODE_BUFFER.try_with(|slot| slot.set(std::mem::take(&mut self.0)));
-        }
-    }
-}
-
 use crate::Error as BlockError;
 use crate::block::{self, simd};
 
@@ -228,7 +186,7 @@ impl ReaderBuilder {
 pub struct Reader<R> {
     pub(super) r: R,
     /// Decompressed payload of the current block.
-    pub(super) decoded: DecodeBuffer,
+    pub(super) decoded: Vec<u8>,
     /// Read position within `decoded`.
     pub(super) decoded_pos: usize,
     /// Raw chunk-body scratch.
@@ -271,7 +229,7 @@ impl<R: Read> Reader<R> {
     fn with_builder(r: R, b: ReaderBuilder) -> Self {
         Self {
             r,
-            decoded: DecodeBuffer::default(),
+            decoded: Vec::new(),
             decoded_pos: 0,
             buf: Vec::new(),
             cb_buf: Vec::new(),
@@ -707,7 +665,7 @@ impl<R: Read> Reader<R> {
     /// `self.decoded`.
     fn decode_simd_chunk(&mut self, chunk_len: usize, dlen: usize, block: usize) -> Result<()> {
         // The decoder writes every byte, so a reused buffer needs no clearing.
-        self.decoded.prepare_simd(dlen);
+        self.decoded.resize(dlen, 0);
         self.decoded_pos = 0;
         let payload = &self.buf[..chunk_len];
         decode_simd_chunk(

@@ -54,7 +54,12 @@ impl Entry for u16 {
 trait Probe: Copy {
     fn record(pos: usize, word: u64) -> Self;
     fn pos(self) -> usize;
-    fn prefix(self, src: &[u8]) -> u32;
+    /// Returns the four-byte little-endian prefix at `self.pos()`.
+    ///
+    /// # Safety
+    ///
+    /// `self.pos() + 4 <= src.len()`.
+    unsafe fn prefix(self, src: &[u8]) -> u32;
 }
 
 impl Probe for [u32; 2] {
@@ -67,7 +72,7 @@ impl Probe for [u32; 2] {
         self[1] as usize
     }
     #[inline(always)]
-    fn prefix(self, _: &[u8]) -> u32 {
+    unsafe fn prefix(self, _: &[u8]) -> u32 {
         self[0]
     }
 }
@@ -82,9 +87,9 @@ impl Probe for u16 {
         self as usize
     }
     #[inline(always)]
-    fn prefix(self, src: &[u8]) -> u32 {
-        let pos = self.pos();
-        u32::from_le_bytes(src[pos..pos + 4].try_into().unwrap())
+    unsafe fn prefix(self, src: &[u8]) -> u32 {
+        // SAFETY: caller guarantees `self.pos() + 4 <= src.len()`.
+        unsafe { load32(src, self.pos()) }
     }
 }
 
@@ -176,18 +181,21 @@ impl<'a> Encoder<'a> {
                     continue;
                 }
 
-                if cv as u32 == first.prefix(src) {
+                // SAFETY: the table holds 0 or positions below s_limit.
+                if cv as u32 == unsafe { first.prefix(src) } {
                     candidate = first.pos();
                     break;
                 }
                 let third = table[hash2];
                 table[hash2] = E::record(s + 2, cv >> 16);
-                if (cv >> 8) as u32 == second.prefix(src) {
+                // SAFETY: as above.
+                if (cv >> 8) as u32 == unsafe { second.prefix(src) } {
                     candidate = second.pos();
                     s += 1;
                     break;
                 }
-                if (cv >> 16) as u32 == third.prefix(src) {
+                // SAFETY: as above.
+                if (cv >> 16) as u32 == unsafe { third.prefix(src) } {
                     candidate = third.pos();
                     s += 2;
                     break;
@@ -238,14 +246,14 @@ impl<'a> Encoder<'a> {
                 let x = prev >> 16;
                 let curr_hash = hash6(x, table_bits) as usize;
                 let current = table[curr_hash];
-                candidate = current.pos();
                 table[m2_hash] = E::record(s - 2, prev);
                 table[curr_hash] = E::record(s, x);
-                if x as u32 != current.prefix(src) {
+                if x as u32 != unsafe { current.prefix(src) } {
                     cv = unsafe { load64(src, s + 1) };
                     s += 1;
                     break;
                 }
+                candidate = current.pos();
                 repeat = s - candidate;
                 base = s;
                 s += 4;

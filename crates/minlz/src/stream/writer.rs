@@ -314,9 +314,6 @@ impl<W: Write> Writer<W> {
     /// `append_index = true`, written to the stream after padding).
     fn close_inner(&mut self, build_index: bool) -> io::Result<Vec<u8>> {
         self.flush_ibuf()?;
-        if !self.obuf.is_empty() && self.obuf.capacity() <= super::MAX_BLOCK_SIZE + 1024 {
-            let _ = ENCODE_BUFFER.try_with(|slot| slot.set(std::mem::take(&mut self.obuf)));
-        }
         // An empty stream is the EOF chunk alone, as Go writes it.
         self.emit_eof()?;
 
@@ -405,11 +402,6 @@ impl<W: Write> Writer<W> {
         let n = if self.uncompressed {
             0
         } else {
-            if self.obuf.capacity() == 0 {
-                self.obuf = ENCODE_BUFFER
-                    .try_with(std::cell::Cell::take)
-                    .unwrap_or_default();
-            }
             encode_block(&mut self.obuf, block, self.level)?
         };
         if n > 0 {
@@ -531,11 +523,6 @@ impl<W: Write> Write for Writer<W> {
         self.flush_ibuf()?;
         self.w.flush()
     }
-}
-
-thread_local! {
-    // Reuse initialized scratch across writers just as we do between chunks.
-    static ENCODE_BUFFER: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
 }
 
 /// Reports whether a stream written at `level` has SIMD chunks, and so the flag in its
