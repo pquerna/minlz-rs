@@ -1887,3 +1887,43 @@ fn limited_lens_matches_package_merge() {
         }
     }
 }
+
+/// Checks large-block (> 64 KiB) Fastest parsing against untouched prefix-cache slots and
+/// thread-local table reuse across consecutive blocks with distinct `src[..4]` prefixes.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn parse_block_prefix_cache_untouched_slots() {
+    let mut rng = Rng(0x5eed_cafe);
+    for &len in &[(64 << 10) + 1, 96 << 10, 128 << 10] {
+        // Block 1: non-zero prefix at pos 0, followed by runs of zeros (would falsely match
+        // zero-initialized `[0, 0]` slots) and repeats of `src[..4]`.
+        let mut block1 = vec![0u8; len];
+        block1[..4].copy_from_slice(b"ABCD");
+        for off in (128..len.saturating_sub(16)).step_by(4096) {
+            block1[off..off + 4].copy_from_slice(b"ABCD");
+        }
+        // Block 2: different prefix on the same thread to catch stale `PREFIX_15` reuse; alternates
+        // incompressible and compressible runs while embedding block1's prefix and zero runs.
+        let mut block2 = rng.mixed(len);
+        block2[..4].copy_from_slice(b"WXYZ");
+        for off in (256..len.saturating_sub(32)).step_by(2048) {
+            block2[off..off + 8].copy_from_slice(&[0u8; 8]);
+            block2[off + 8..off + 12].copy_from_slice(b"ABCD");
+            block2[off + 12..off + 16].copy_from_slice(b"WXYZ");
+        }
+
+        for level in [LEVEL_FASTEST, LEVEL_FASTEST | LEVEL_DELTA] {
+            for (tag, src) in [("zeros-and-prefix", &block1), ("reuse-and-mixed", &block2)] {
+                let enc = encode_level(src, level);
+                assert!(
+                    is_simd(&enc),
+                    "len={len} level={level} case={tag}: expected SIMD block"
+                );
+                assert!(
+                    decode_simd_block_strict(&enc).as_deref() == Ok(src.as_slice()),
+                    "len={len} level={level} case={tag}: roundtrip mismatch"
+                );
+            }
+        }
+    }
+}
