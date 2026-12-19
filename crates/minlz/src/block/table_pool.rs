@@ -22,6 +22,8 @@ use std::thread::LocalKey;
 pub(super) type Pool<T> = LocalKey<Cell<Option<Box<T>>>>;
 
 thread_local! {
+    /// Position and four-byte prefix for the SIMD fastest parser.
+    pub(super) static PREFIX_15: Cell<Option<Box<[[u32; 2]; 1 << 15]>>> = const { Cell::new(None) };
     pub(super) static U32_13: Cell<Option<Box<[u32; 1 << 13]>>> = const { Cell::new(None) };
     pub(super) static U32_15: Cell<Option<Box<[u32; 1 << 15]>>> = const { Cell::new(None) };
     pub(super) static U16_13: Cell<Option<Box<[u16; 1 << 13]>>> = const { Cell::new(None) };
