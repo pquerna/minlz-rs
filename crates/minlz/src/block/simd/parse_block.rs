@@ -19,7 +19,7 @@ use super::encode::{Encoder, match_back};
 use crate::block::format::INPUT_MARGIN;
 use crate::block::hash::hash6;
 use crate::block::load_store::{load32, load64};
-use crate::block::table_pool::{self, U16_14, U32_15};
+use crate::block::table_pool::{self, PREFIX_15, U16_14};
 
 /// A hash table entry: a position in the block.
 pub(super) trait Entry: Copy + Default {
@@ -49,12 +49,51 @@ impl Entry for u16 {
     }
 }
 
+trait Probe: Copy {
+    fn record(pos: usize, word: u64) -> Self;
+    fn pos(self) -> usize;
+    fn prefix(self, src: &[u8]) -> u32;
+}
+
+impl Probe for [u32; 2] {
+    #[inline(always)]
+    fn record(pos: usize, word: u64) -> Self {
+        [pos as u32, word as u32]
+    }
+    #[inline(always)]
+    fn pos(self) -> usize {
+        self[0] as usize
+    }
+    #[inline(always)]
+    fn prefix(self, _: &[u8]) -> u32 {
+        self[1]
+    }
+}
+
+impl Probe for u16 {
+    #[inline(always)]
+    fn record(pos: usize, _: u64) -> Self {
+        pos as u16
+    }
+    #[inline(always)]
+    fn pos(self) -> usize {
+        self as usize
+    }
+    #[inline(always)]
+    fn prefix(self, src: &[u8]) -> u32 {
+        let pos = self.pos();
+        u32::from_le_bytes(src[pos..pos + 4].try_into().unwrap())
+    }
+}
+
 impl<'a> Encoder<'a> {
     /// Parses src like Go's function `encodeBlockGo`, without its size and offset limits.
     pub(super) fn encode_block(&mut self, src: &'a [u8]) {
-        let mut table = table_pool::get(&U32_15);
+        let mut table = table_pool::get_clean(&PREFIX_15);
+        // An untouched slot names position zero, not a guaranteed miss.
+        table.fill([0, u32::from_le_bytes(src[..4].try_into().unwrap())]);
         self.parse_block(src, &mut table);
-        table_pool::put(&U32_15, table);
+        table_pool::put(&PREFIX_15, table);
     }
 
     /// Parses src as [`Encoder::encode_block`] does, for blocks of at most 64 KB, with fewer and 16
@@ -68,10 +107,10 @@ impl<'a> Encoder<'a> {
     /// The body of encode_block and encode_block_64k, which differ only in their tables.
     ///
     /// Its loads are unchecked, as Go's: src has more than MIN_SAVING bytes, s and the entries
-    /// of the zeroed table stay at most s_limit, and candidates and repeat sources are below s.
+    /// of the initialized table stay at most s_limit, and candidates and repeat sources are below s.
     // Not inlined, see parse_fast.
     #[inline(never)]
-    fn parse_block<E: Entry, const N: usize>(&mut self, src: &'a [u8], table: &mut [E; N]) {
+    fn parse_block<E: Probe, const N: usize>(&mut self, src: &'a [u8], table: &mut [E; N]) {
         const SKIP_LOG: usize = 6;
         const CHECK_REP: usize = 1;
         let table_bits = N.trailing_zeros();
@@ -90,10 +129,10 @@ impl<'a> Encoder<'a> {
                 }
                 let hash0 = hash6(cv, table_bits) as usize;
                 let hash1 = hash6(cv >> 8, table_bits) as usize;
-                candidate = table[hash0].get();
-                let candidate2 = table[hash1].get();
-                table[hash0] = E::new(s);
-                table[hash1] = E::new(s + 1);
+                let first = table[hash0];
+                let second = table[hash1];
+                table[hash0] = E::record(s, cv);
+                table[hash1] = E::record(s + 1, cv >> 8);
                 let hash2 = hash6(cv >> 16, table_bits) as usize;
 
                 // SAFETY: s + 4 <= next_s <= s_limit, and the repeat offset is at most the output,
@@ -135,21 +174,19 @@ impl<'a> Encoder<'a> {
                     continue;
                 }
 
-                // SAFETY: the table holds 0 or positions below s_limit.
-                if cv as u32 == unsafe { load32(src, candidate) } {
+                if cv as u32 == first.prefix(src) {
+                    candidate = first.pos();
                     break;
                 }
-                candidate = table[hash2].get();
-                // SAFETY: as candidate.
-                if (cv >> 8) as u32 == unsafe { load32(src, candidate2) } {
-                    table[hash2] = E::new(s + 2);
-                    candidate = candidate2;
+                let third = table[hash2];
+                table[hash2] = E::record(s + 2, cv >> 16);
+                if (cv >> 8) as u32 == second.prefix(src) {
+                    candidate = second.pos();
                     s += 1;
                     break;
                 }
-                table[hash2] = E::new(s + 2);
-                // SAFETY: as above.
-                if (cv >> 16) as u32 == unsafe { load32(src, candidate) } {
+                if (cv >> 16) as u32 == third.prefix(src) {
+                    candidate = third.pos();
                     s += 2;
                     break;
                 }
@@ -198,10 +235,12 @@ impl<'a> Encoder<'a> {
                 let m2_hash = hash6(x, table_bits) as usize;
                 x >>= 16;
                 let curr_hash = hash6(x, table_bits) as usize;
-                candidate = table[curr_hash].get();
-                table[m2_hash] = E::new(s - 2);
-                table[curr_hash] = E::new(s);
-                if x as u32 != unsafe { load32(src, candidate) } {
+                let current = table[curr_hash];
+                candidate = current.pos();
+                // SAFETY: s >= 4 and s < s_limit.
+                table[m2_hash] = E::record(s - 2, unsafe { load64(src, s - 2) });
+                table[curr_hash] = E::record(s, x);
+                if x as u32 != current.prefix(src) {
                     cv = unsafe { load64(src, s + 1) };
                     s += 1;
                     break;
