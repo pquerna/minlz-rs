@@ -103,25 +103,27 @@ fn bump(c: &mut [u32; 256], b: u8) {
 /// Byte loads, as in C: taking the bytes out of 64-bit loads costs a shift and a
 /// zero-extension each.
 pub(super) fn histogram_generic(h: &mut [u32; 256], src: &[u8]) {
-    let mut c = [[0u32; 256]; 4];
+    // The destination itself can carry one chain, avoiding a fourth scratch
+    // table and one load and add per symbol in the reduction.
+    let mut c = [[0u32; 256]; 3];
     let (chunks, rest) = src.as_chunks::<16>();
     for s in chunks {
         bump(&mut c[0], s[0]);
         bump(&mut c[1], s[1]);
         bump(&mut c[2], s[2]);
-        bump(&mut c[3], s[3]);
+        bump(h, s[3]);
         bump(&mut c[0], s[4]);
         bump(&mut c[1], s[5]);
         bump(&mut c[2], s[6]);
-        bump(&mut c[3], s[7]);
+        bump(h, s[7]);
         bump(&mut c[0], s[8]);
         bump(&mut c[1], s[9]);
         bump(&mut c[2], s[10]);
-        bump(&mut c[3], s[11]);
+        bump(h, s[11]);
         bump(&mut c[0], s[12]);
         bump(&mut c[1], s[13]);
         bump(&mut c[2], s[14]);
-        bump(&mut c[3], s[15]);
+        bump(h, s[15]);
     }
     for &b in rest {
         bump(&mut c[0], b);
@@ -130,7 +132,6 @@ pub(super) fn histogram_generic(h: &mut [u32; 256], src: &[u8]) {
         *x = x
             .wrapping_add(c[0][i])
             .wrapping_add(c[1][i])
-            .wrapping_add(c[2][i])
-            .wrapping_add(c[3][i]);
+            .wrapping_add(c[2][i]);
     }
 }

@@ -1051,28 +1051,32 @@ pub(super) fn part_full(ranks: &mut [u8], right: &mut [u8], bm: &mut [u8], thr: 
     let n16 = n & !15;
     let (b_head, mut b_rem) = bm.split_at_mut(n16 / 8);
     let (b2, _) = b_head.as_chunks_mut::<2>();
-    let (mut i, mut nl) = (0usize, 0usize);
+    let (mut i, mut nr) = (0usize, 0usize);
+    let left = ranks.as_mut_ptr();
+    let right = rem_r.as_mut_ptr();
     for b in b2 {
-        let r: &[u8; 16] = ranks[i..i + 16].try_into().unwrap();
-        let v = ld16_arr(r);
-        i += 16;
+        // SAFETY: b2 has n / 16 entries. Load the full group before compacting in place.
+        let v = unsafe { ld16(left.add(i)) };
         let bits = !u8x16_le_mask(v, tv, zero);
         *b = bits.to_le_bytes();
         let (b0, b1) = (bits as u8, (bits >> 8) as u8);
-        let (pc0, pc1) = (b0.count_ones() as usize, b1.count_ones() as usize);
-        // One swizzle compacts both R (low u64) and L (high u64) for each 8-byte half,
-        // halving table loads and `i8x16_swizzle` instructions (4 -> 2 per 16 ranks).
+        let mid = nr + b0.count_ones() as usize;
         let p0 = i8x16_swizzle(v, ctab_both(b0));
-        st8_lo(rem_r, p0);
-        rem_r = &mut rem_r[pc0..];
-        ranks[nl..nl + 8].copy_from_slice(&u64x2_extract_lane::<1>(p0).to_le_bytes());
-        nl += 8 - pc0;
         let p1 = i8x16_swizzle(i64x2_shuffle::<1, 1>(v, v), ctab_both(b1));
-        st8_lo(rem_r, p1);
-        rem_r = &mut rem_r[pc1..];
-        ranks[nl..nl + 8].copy_from_slice(&u64x2_extract_lane::<1>(p1).to_le_bytes());
-        nl += 8 - pc1;
+        // SAFETY: nr <= i and mid <= i + 8 count right ranks so far. The
+        // complementary left counts obey the same bounds. Both buffers have
+        // n >= i + 16 bytes, so no 8-byte store reaches the next input group.
+        unsafe {
+            v128_store64_lane::<0>(p0, right.add(nr).cast());
+            v128_store64_lane::<1>(p0, left.add(i - nr).cast());
+            v128_store64_lane::<0>(p1, right.add(mid).cast());
+            v128_store64_lane::<1>(p1, left.add(i + 8 - mid).cast());
+        }
+        nr += bits.count_ones() as usize;
+        i += 16;
     }
+    let mut nl = i - nr;
+    rem_r = &mut rem_r[nr..];
     if i + 8 <= n {
         let r: &[u8; 8] = ranks[i..i + 8].try_into().unwrap();
         let v = ld8_arr(r);
