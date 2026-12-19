@@ -49,6 +49,8 @@ impl Entry for u16 {
     }
 }
 
+/// Large blocks cache the four-byte prefix in the low word. A miss can
+/// discard the whole entry without extracting its position.
 trait Probe: Copy {
     fn record(pos: usize, word: u64) -> Self;
     fn pos(self) -> usize;
@@ -58,15 +60,15 @@ trait Probe: Copy {
 impl Probe for [u32; 2] {
     #[inline(always)]
     fn record(pos: usize, word: u64) -> Self {
-        [pos as u32, word as u32]
+        [word as u32, pos as u32]
     }
     #[inline(always)]
     fn pos(self) -> usize {
-        self[0] as usize
+        self[1] as usize
     }
     #[inline(always)]
     fn prefix(self, _: &[u8]) -> u32 {
-        self[1]
+        self[0]
     }
 }
 
@@ -91,7 +93,7 @@ impl<'a> Encoder<'a> {
     pub(super) fn encode_block(&mut self, src: &'a [u8]) {
         let mut table = table_pool::get_clean(&PREFIX_15);
         // An untouched slot names position zero, not a guaranteed miss.
-        table.fill([0, u32::from_le_bytes(src[..4].try_into().unwrap())]);
+        table.fill([u32::from_le_bytes(src[..4].try_into().unwrap()), 0]);
         self.parse_block(src, &mut table);
         table_pool::put(&PREFIX_15, table);
     }
@@ -231,14 +233,13 @@ impl<'a> Encoder<'a> {
                     break 'outer;
                 }
                 // SAFETY: 4 < s < s_limit after a match; the table as above.
-                let mut x = unsafe { load64(src, s - 2) };
-                let m2_hash = hash6(x, table_bits) as usize;
-                x >>= 16;
+                let prev = unsafe { load64(src, s - 2) };
+                let m2_hash = hash6(prev, table_bits) as usize;
+                let x = prev >> 16;
                 let curr_hash = hash6(x, table_bits) as usize;
                 let current = table[curr_hash];
                 candidate = current.pos();
-                // SAFETY: s >= 4 and s < s_limit.
-                table[m2_hash] = E::record(s - 2, unsafe { load64(src, s - 2) });
+                table[m2_hash] = E::record(s - 2, prev);
                 table[curr_hash] = E::record(s, x);
                 if x as u32 != current.prefix(src) {
                     cv = unsafe { load64(src, s + 1) };
